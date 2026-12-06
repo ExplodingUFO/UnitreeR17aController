@@ -141,6 +141,7 @@ async fn launch_with_commands(
         .route("/v1/traces", post(trace_start).get(traces))
         .route("/v1/traces/stop", post(trace_stop))
         .route("/v1/traces/{id}", get(trace_read))
+        .route("/v1/traces/{id}/analysis", get(trace_analysis))
         .route("/v1/events", get(events))
         .with_state(state.clone())
         .layer(middleware::from_fn_with_state(state, authorize))
@@ -741,6 +742,21 @@ async fn trace_stop(State(state): State<ApiState>) -> Result<Json<Option<TraceSu
         .map_err(|_| trace_error("trace_unavailable".into()))?
         .map(Json)
         .map_err(trace_error)
+}
+
+async fn trace_analysis(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::trace::MotionComparison>, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let recording = state.journal.trace_read(&id).map_err(trace_error)?;
+        recording
+            .motion_comparison()
+            .map(Json)
+            .map_err(|_| ApiError::new("trace_analysis", "采样时间轴无法对齐"))
+    })
+    .await
+    .map_err(|_| trace_error("trace_unavailable".into()))?
 }
 
 #[derive(Default, Deserialize)]
@@ -1640,12 +1656,12 @@ mod tests {
                 excursion: 0.1,
                 speed: 0.02,
                 max_friction: Some(0.1),
-                speeds: Vec::new(),
-                cartesian: None,
+                ..Default::default()
             },
             center_reference: [0.0; 7],
             center_measured: [0.0; 7],
             tcp: None,
+            tool_payload: None,
             baseline: crate::tuning::ServoTuning::default(),
             recommended: None,
             trials: vec![],

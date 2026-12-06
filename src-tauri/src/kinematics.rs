@@ -22,6 +22,33 @@ pub struct Pose {
 
 pub type TcpTransform = Pose;
 
+/// Attached tool mass and center of mass in the URDF Link7 frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolPayload {
+    pub mass_kg: f64,
+    pub center_of_mass_m: [f64; 3],
+}
+
+impl ToolPayload {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.mass_kg.is_finite() || self.mass_kg < 0.0 {
+            return Err("tool payload mass must be finite and nonnegative".into());
+        }
+        let radius = self
+            .center_of_mass_m
+            .iter()
+            .fold(0.0_f64, |r, m| r.hypot(*m));
+        if !radius.is_finite() {
+            return Err("tool payload center of mass must be finite".into());
+        }
+        if !(self.mass_kg * 9.81 * radius.max(1.0)).is_finite() {
+            return Err("tool payload moment is unrepresentable".into());
+        }
+        Ok(())
+    }
+}
+
 impl Pose {
     #[cfg(test)]
     pub fn identity() -> Self {
@@ -190,6 +217,32 @@ impl CartesianPath {
             axis
         })
     }
+
+    fn tracking_error(self, current: &Pose, axis: Vector3<f64>) -> Result<Twist, String> {
+        let current = to_isometry(current)?;
+        let origin = to_isometry(&self.origin)?;
+        let translation = origin.translation.vector - current.translation.vector;
+        let rotation = if self.axis >= 3 {
+            // Correct the selected axis directly. Projecting the full rotation
+            // to the origin couples the correction to free rotation about the
+            // axis and changes it abruptly when that rotation crosses pi.
+            let current_axis = current.rotation * (origin.rotation.inverse() * axis);
+            UnitQuaternion::rotation_between(&current_axis, &axis)
+                .unwrap_or_else(|| origin.rotation * current.rotation.inverse())
+        } else {
+            origin.rotation * current.rotation.inverse()
+        };
+        let angular = rotation.scaled_axis();
+        Ok(Twist::new(
+            translation.x,
+            translation.y,
+            translation.z,
+            angular.x,
+            angular.y,
+            angular.z,
+        ))
+    }
+
     fn correct(
         self,
         current: &Pose,
@@ -197,7 +250,7 @@ impl CartesianPath {
     ) -> Result<(Twist, SMatrix<f64, 6, 6>), String> {
         let axis = self.axis_in_base()?;
         let perpendicular = Matrix3::identity() - axis * axis.transpose();
-        let error = Twist::from_row_slice(&pose_error(current, &self.origin));
+        let error = self.tracking_error(current, axis)?;
         let mut result = desired;
         let mut priority = SMatrix::<f64, 6, 6>::identity();
         for block in 0..2 {
@@ -252,6 +305,21 @@ pub struct StepCandidate {
     pub ddq: [f64; 7],
     /// Achieved projection along the requested twist, including all scaling.
     pub speed_scale: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct JogStep {
+    pub candidate: StepCandidate,
+    /// Multiplier on the requested jog twist before the derivative-bounded QP.
+    /// The candidate's speed_scale reports actual progress from finite FK.
+    pub singularity_scale: f64,
+}
+
+#[derive(Clone, Copy)]
+struct JogObjective {
+    command: Twist,
+    scale: f64,
+    posture: SVector<f64, 7>,
 }
 
 #[derive(Clone, Debug)]
@@ -637,7 +705,17 @@ impl Kinematics {
     /// inertials as the official R1-7A model. Positive values are the torque
     /// the actuator must apply to hold the commanded configuration.
     pub fn gravity(&self, q: &[f64; 7]) -> Result<[f64; 7], String> {
+        self.gravity_with_payload(q, ToolPayload::default())
+    }
+
+    /// Add the holding torque for a point mass fixed to Link7, in Nm.
+    pub fn gravity_with_payload(
+        &self,
+        q: &[f64; 7],
+        payload: ToolPayload,
+    ) -> Result<[f64; 7], String> {
         self.validate_q(q)?;
+        payload.validate()?;
         let mut transform = Isometry3::identity();
         let mut origins = [Vector3::zeros(); 7];
         let mut axes = [Vector3::zeros(); 7];
@@ -661,6 +739,18 @@ impl Kinematics {
             }
             torque[i] = -gravity_moment;
         }
+        if payload.mass_kg > 0.0 {
+            let link7 = transform * self.tip;
+            // Rotate the mass-weighted offset so a large CoM with tiny mass
+            // stays representable throughout the transform.
+            let moment =
+                link7.rotation * (Vector3::from(payload.center_of_mass_m) * payload.mass_kg);
+            let gravity = Vector3::new(0.0, 0.0, -9.81);
+            for i in 0..7 {
+                let lever = (link7.translation.vector - origins[i]) * payload.mass_kg + moment;
+                torque[i] -= axes[i].dot(&lever.cross(&gravity));
+            }
+        }
         if !torque.iter().all(|value| value.is_finite()) {
             return Err("non-finite gravity torque".into());
         }
@@ -675,6 +765,28 @@ impl Kinematics {
     /// Invalid dynamics, blocked constraints and unproductive numerical solutions
     /// return errors for the caller to stop/resynchronize. No hidden IK iteration.
     pub fn step(&self, input: StepInput) -> Result<StepCandidate, String> {
+        self.step_inner(input, None).map(|result| result.candidate)
+    }
+
+    /// Advance an active, smoothed velocity jog from the last accepted reference.
+    /// Keep the same posture anchor throughout a jog. After a continuous
+    /// resynchronization, establish a new anchor from the accepted reference.
+    pub fn step_jog(&self, input: StepInput, posture_anchor: [f64; 7]) -> Result<JogStep, String> {
+        self.validate_q(&posture_anchor)?;
+        if !matches!(input.target, LocalTarget::Velocity { .. })
+            || input.planning.is_some()
+            || !input.smoothing.is_some_and(|state| !state.stopping)
+        {
+            return Err("jog requires an active smoothed velocity target without planning".into());
+        }
+        self.step_inner(input, Some(posture_anchor))
+    }
+
+    fn step_inner(
+        &self,
+        input: StepInput,
+        posture_anchor: Option<[f64; 7]>,
+    ) -> Result<JogStep, String> {
         let smoothed_input = input.clone();
         let StepInput {
             reference,
@@ -756,12 +868,7 @@ impl Kinematics {
             1.0 / limits.angular_speed,
             1.0 / limits.angular_speed,
         ]);
-        let mut a = jacobian;
-        for row in 0..6 {
-            for col in 0..7 {
-                a[(row, col)] *= task_weights[row] * speeds[col];
-            }
-        }
+        let a = weighted_jacobian(jacobian, task_weights, speeds);
         let b = desired_bounded.component_mul(&task_weights);
         if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
             return Err("invalid weighted system".into());
@@ -775,19 +882,50 @@ impl Kinematics {
         }
         let damping = 0.002 + 0.08 * (1.0 - (sigma / 0.05).min(1.0)).powi(2);
         let system = a * a.transpose() + SMatrix::<f64, 6, 6>::identity() * damping.powi(2);
-        let y = system
-            .cholesky()
-            .ok_or("DLS factorization failed")?
-            .solve(&b);
+        let factor = system.cholesky().ok_or("DLS factorization failed")?;
+        let y = factor.solve(&b);
         if !y.iter().all(|v| v.is_finite()) || (system * y - b).norm() > 1e-7 * (1.0 + b.norm()) {
             return Err("DLS solve has an invalid residual".into());
         }
         let normalized = a.transpose() * y;
-        let raw: SVector<f64, 7> = SVector::from_fn(|i, _| speeds[i] * normalized[i]);
+        let raw = normalized.component_mul(&SVector::from(speeds));
         if !raw.iter().all(|v| v.is_finite()) {
             return Err("non-finite DLS result".into());
         }
-        if smoothing.is_some() {
+        if let Some(state) = smoothing {
+            let jog = if let Some(anchor) = posture_anchor {
+                // Scale commanded progress and retain the transverse FK correction.
+                let correction = state.path.map_or_else(
+                    || Ok(Twist::zeros()),
+                    |path| path.correct(&current, Twist::zeros()).map(|(v, _)| v),
+                )?;
+                let command = desired_bounded - correction * task_scale;
+                let direction = command.component_mul(&task_weights);
+                let probe = a.transpose() * factor.solve(&direction);
+                let scale = self.jog_singularity_scale(
+                    &smoothed_input,
+                    a,
+                    direction,
+                    task_weights,
+                    speeds,
+                    probe,
+                )?;
+                // Reserve most of the joint velocity for tracking. Project the
+                // small centering request toward the Jacobian null space.
+                let cap = 0.15 * probe.amax().min(1.0) * scale;
+                let centering = SVector::<f64, 7>::from_fn(|i, _| {
+                    ((anchor[i] - reference[i]) / speeds[i]).clamp(-cap, cap)
+                });
+                let posture = (centering - a.transpose() * factor.solve(&(a * centering)))
+                    .component_mul(&SVector::from(speeds));
+                Some(JogObjective {
+                    command,
+                    scale,
+                    posture,
+                })
+            } else {
+                None
+            };
             let mut candidate = self.smoothed_candidate(
                 &smoothed_input,
                 current,
@@ -795,9 +933,13 @@ impl Kinematics {
                 desired_bounded,
                 raw,
                 damping,
+                jog,
             )?;
             candidate.speed_scale *= task_scale;
-            return Ok(candidate);
+            return Ok(JogStep {
+                candidate,
+                singularity_scale: jog.map_or(1.0, |jog| jog.scale),
+            });
         }
         // alpha is an interval, not just an upper bound: acceleration can impose
         // a lower bound when already moving. Never scale below that bound.
@@ -852,12 +994,12 @@ impl Kinematics {
             }
         }
         if b.norm() < 1e-12 {
-            return Ok(StepCandidate {
+            return Ok(unscaled_step(StepCandidate {
                 q,
                 dq,
                 ddq: std::array::from_fn(|i| (dq[i] - previous_velocity[i]) / dt),
                 speed_scale: if desired.norm() == 0.0 { 1.0 } else { 0.0 },
-            });
+            }));
         }
         if alpha < 1e-9 || dq.iter().all(|v| v.abs() < 1e-12) {
             return Err("local motion blocked by limits or singularity".into());
@@ -896,12 +1038,65 @@ impl Kinematics {
         if !speed_scale.is_finite() {
             return Err("invalid achieved speed scale".into());
         }
-        Ok(StepCandidate {
+        Ok(unscaled_step(StepCandidate {
             q,
             dq,
             ddq: std::array::from_fn(|i| (dq[i] - previous_velocity[i]) / dt),
             speed_scale,
-        })
+        }))
+    }
+
+    fn jog_singularity_scale(
+        &self,
+        input: &StepInput,
+        jacobian: Jacobian,
+        command: Twist,
+        task_weights: Twist,
+        speeds: [f64; 7],
+        probe: SVector<f64, 7>,
+    ) -> Result<f64, String> {
+        let magnitude = command.norm();
+        if magnitude < 1e-10 {
+            return Ok(1.0);
+        }
+        // A weak mode can still realize the command with ample speed headroom.
+        // Use the residual too, since damping can hide an unreachable direction
+        // by producing little or no joint velocity.
+        let speed_pressure = smoothstep((probe.amax() - 0.5) / 0.5);
+        let missed_fraction = (jacobian * probe - command).norm() / magnitude;
+        let pressure = speed_pressure.max(smoothstep((missed_fraction - 0.02) / 0.18));
+        if pressure == 0.0 {
+            return Ok(1.0);
+        }
+        // In velocity-normalized units a singular value comparable to the
+        // command magnitude means that tracking that mode consumes most of a
+        // normalized joint-speed unit. This is a soft directional threshold.
+        let band = magnitude.powi(2);
+        let direction = command / magnitude;
+        let loss = directional_loss(jacobian, direction, band)?;
+        // Leave ordinary tracking alone. For larger losses keep a fraction of
+        // the command proportional to the remaining directional authority.
+        let severity = pressure * loss * smoothstep((loss - 0.08) / 0.22);
+        if severity == 0.0 {
+            return Ok(1.0);
+        }
+
+        // Probe both sides along the candidate direction, at most 3 mrad
+        // per joint. A symmetric probe distinguishes exiting from approaching
+        // without deciding from the sign of a singular vector.
+        let trial = probe.component_mul(&SVector::from(speeds)) / probe.amax().max(1.0);
+        let horizon = 0.15_f64.min(0.003 / trial.amax());
+        let loss_at = |sign: f64| {
+            let q = std::array::from_fn(|i| input.reference[i] + sign * horizon * trial[i]);
+            let ahead = self.evaluate(&q, &input.tcp)?.1;
+            directional_loss(
+                weighted_jacobian(ahead, task_weights, speeds),
+                direction,
+                band,
+            )
+        };
+        let release = smoothstep((loss_at(-1.0)? - loss_at(1.0)?) / 0.004);
+        Ok(1.0 - severity * (1.0 - release))
     }
 
     fn braking_reference(
@@ -949,7 +1144,7 @@ impl Kinematics {
         if let Some(path) = state.path {
             let axis = path.axis_in_base()?;
             let perpendicular = Matrix3::identity() - axis * axis.transpose();
-            let error = Twist::from_row_slice(&pose_error(&current, &path.origin));
+            let error = path.tracking_error(&current, axis)?;
             for block in 0..2 {
                 let project = if (block == 0) == (path.axis < 3) {
                     perpendicular
@@ -1000,6 +1195,7 @@ impl Kinematics {
         Ok((desired, posture))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn smoothed_candidate(
         &self,
         input: &StepInput,
@@ -1008,6 +1204,7 @@ impl Kinematics {
         desired: Twist,
         raw: SVector<f64, 7>,
         damping: f64,
+        jog: Option<JogObjective>,
     ) -> Result<StepCandidate, String> {
         let state = input.smoothing.unwrap();
         let limits = input.limits;
@@ -1019,6 +1216,8 @@ impl Kinematics {
             .and_then(|p| p.guide);
         let (desired, posture) = if state.stopping {
             self.braking_reference(input, current, jacobian, desired, raw, damping)?
+        } else if let Some(jog) = jog {
+            (desired + (jog.scale - 1.0) * jog.command, jog.posture)
         } else {
             let posture = if let Some(guide) = guide {
                 if guide.axis >= 3 {
@@ -1120,7 +1319,7 @@ impl Kinematics {
         // Path-correction priorities belong to the objective, not the progress
         // metric: a transverse correction can briefly oppose its old velocity
         // while the commanded direction still makes useful progress.
-        let requested = task_weights * desired;
+        let requested = task_weights * jog.map_or(desired, |jog| jog.command);
         let projection = if requested.norm_squared() < 1e-20 {
             1.0
         } else {
@@ -1136,6 +1335,37 @@ impl Kinematics {
             speed_scale: projection.clamp(0.0, 1.0),
         })
     }
+}
+
+fn unscaled_step(candidate: StepCandidate) -> JogStep {
+    JogStep {
+        candidate,
+        singularity_scale: 1.0,
+    }
+}
+
+fn weighted_jacobian(jacobian: Jacobian, task: Twist, speeds: [f64; 7]) -> Jacobian {
+    Jacobian::from_fn(|row, col| jacobian[(row, col)] * (task[row] * speeds[col]))
+}
+
+fn directional_loss(jacobian: Jacobian, direction: Twist, band: f64) -> Result<f64, String> {
+    let gram = jacobian * jacobian.transpose();
+    let band = band.max(gram.trace() * 32.0 * f64::EPSILON);
+    let system = gram + SMatrix::<f64, 6, 6>::identity() * band;
+    let filtered = system
+        .cholesky()
+        .ok_or("jog directional factorization failed")?
+        .solve(&direction);
+    let loss = band * direction.dot(&filtered);
+    if !loss.is_finite() {
+        return Err("non-finite jog directional loss".into());
+    }
+    Ok(loss.clamp(0.0, 1.0))
+}
+
+fn smoothstep(ratio: f64) -> f64 {
+    let x = ratio.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
 }
 
 fn to_isometry(pose: &Pose) -> Result<Isometry3<f64>, String> {
@@ -1531,9 +1761,12 @@ mod tests {
                     for tick in 0..360 {
                         sample.dt = [0.040, 0.002, 0.007, 0.003][tick % 4];
                         let old = k.fk(&sample.reference, &tcp).unwrap();
-                        let c = k.step(sample.clone()).unwrap_or_else(|e| {
-                            panic!("{side} {frame:?} axis={axis} tick={tick}: {e}")
-                        });
+                        let c = k
+                            .step_jog(sample.clone(), q)
+                            .unwrap_or_else(|e| {
+                                panic!("{side} {frame:?} axis={axis} tick={tick}: {e}")
+                            })
+                            .candidate;
                         check_bounds(&k, &sample, &c);
                         let next = k.fk(&c.q, &tcp).unwrap();
                         if tick >= 160 {
@@ -2221,6 +2454,157 @@ mod tests {
     }
 
     #[test]
+    fn payload_serde_defaults_and_validates_physical_inputs() {
+        assert_eq!(
+            serde_json::from_str::<ToolPayload>("{}").unwrap(),
+            ToolPayload::default()
+        );
+        let payload: ToolPayload = serde_json::from_str(r#"{"mass_kg":1.25}"#).unwrap();
+        assert_eq!(payload.mass_kg, 1.25);
+        assert_eq!(payload.center_of_mass_m, [0.0; 3]);
+        let payload = ToolPayload {
+            center_of_mass_m: [-0.1, 0.02, 0.13],
+            ..payload
+        };
+        assert_eq!(
+            serde_json::from_str::<ToolPayload>(&serde_json::to_string(&payload).unwrap()).unwrap(),
+            payload
+        );
+        assert!(payload.validate().is_ok());
+        for mass_kg in [-1.0, f64::INFINITY, f64::NAN] {
+            assert!(ToolPayload { mass_kg, ..payload }.validate().is_err());
+        }
+        let invalid_com = ToolPayload {
+            mass_kg: 0.0,
+            center_of_mass_m: [0.0, f64::NAN, 0.0],
+        };
+        let k = Kinematics::load("right").unwrap();
+        assert!(k.gravity_with_payload(&interior(), invalid_com).is_err());
+        assert!(
+            k.gravity_with_payload(
+                &interior(),
+                ToolPayload {
+                    mass_kg: f64::MAX,
+                    ..payload
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn payload_gravity_uses_link7_frame_and_every_joint_axis() {
+        let xml = planar_urdf()
+            .replace("xyz=\"0 0 1\"", "xyz=\"0 1 0\"")
+            .replace("Link7", "flange")
+            .replace(
+                "</robot>",
+                &format!(
+                    "<link name=\"Link7\"/><joint name=\"tool_mount\" type=\"fixed\">\
+                     <parent link=\"flange\"/><child link=\"Link7\"/>\
+                     <origin xyz=\"0.25 0 0\" rpy=\"0 {FRAC_PI_2} 0\"/></joint></robot>"
+                ),
+            );
+        let k = Kinematics::from_urdf(&xml).unwrap();
+        let q = [0.0; 7];
+        let payload = ToolPayload {
+            mass_kg: 2.0,
+            center_of_mass_m: [0.0, 0.0, 0.2],
+        };
+        for (i, torque) in k
+            .gravity_with_payload(&q, payload)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+        {
+            let lever = (6 - i) as f64 + 0.45;
+            assert!(
+                (torque - (-2.0 * 9.81 * lever)).abs() < 1e-12,
+                "joint {i}: {torque}"
+            );
+        }
+        let mut turned = q;
+        turned[6] = FRAC_PI_2;
+        let torque = k.gravity_with_payload(&turned, payload).unwrap();
+        assert!((torque[0] - (-2.0 * 9.81 * 6.0)).abs() < 1e-12);
+        assert!(torque[6].abs() < 1e-12);
+        let empty = ToolPayload {
+            mass_kg: -0.0,
+            ..payload
+        };
+        for torque in k.gravity_with_payload(&q, empty).unwrap() {
+            assert_eq!(torque.to_bits(), (-0.0_f64).to_bits());
+        }
+    }
+
+    #[test]
+    fn payload_gravity_matches_potential_energy_derivative_on_both_arms() {
+        let payload = ToolPayload {
+            mass_kg: 0.75,
+            center_of_mass_m: [0.06, -0.04, 0.11],
+        };
+        let com = Pose {
+            translation: payload.center_of_mass_m,
+            ..Pose::identity()
+        };
+        let half_step = 1e-6;
+        for side in ["left", "right"] {
+            let k = Kinematics::load(side).unwrap();
+            for q in [[0.0; 7], interior(), interior().map(|v| -v)] {
+                let empty = k.gravity(&q).unwrap();
+                assert_eq!(
+                    empty.map(f64::to_bits),
+                    k.gravity_with_payload(
+                        &q,
+                        ToolPayload {
+                            mass_kg: 0.0,
+                            ..payload
+                        }
+                    )
+                    .unwrap()
+                    .map(f64::to_bits)
+                );
+                let loaded = k.gravity_with_payload(&q, payload).unwrap();
+                for i in 0..7 {
+                    let mut high = q;
+                    let mut low = q;
+                    high[i] += half_step;
+                    low[i] -= half_step;
+                    let dz = k.fk(&high, &com).unwrap().translation[2]
+                        - k.fk(&low, &com).unwrap().translation[2];
+                    let expected = payload.mass_kg * 9.81 * dz / (2.0 * half_step);
+                    assert!(
+                        (loaded[i] - empty[i] - expected).abs() < 2e-8,
+                        "{side} joint {i}: {expected}, {}",
+                        loaded[i] - empty[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn payload_gravity_rotates_the_representable_first_moment() {
+        let xml = planar_urdf().replace("xyz=\"0 0 1\"", "xyz=\"0 1 0\"");
+        let mut k = Kinematics::from_urdf(&xml).unwrap();
+        k.joints[6].axis = Vector3::z_axis();
+        let mut q = [0.0; 7];
+        let small_angle = 1e-6_f64;
+        q[6] = std::f64::consts::PI - small_angle;
+        let payload = ToolPayload {
+            mass_kg: 1e-308,
+            center_of_mass_m: [1e308, 1e308, 0.0],
+        };
+        payload.validate().unwrap();
+        let torque = k.gravity_with_payload(&q, payload).unwrap();
+        // The final z rotation takes the (1, 1, 0) kg m first moment to
+        // x = -cos(epsilon) - sin(epsilon). Only upstream y axes hold it.
+        let expected = 9.81 * (small_angle.cos() + small_angle.sin());
+        assert!(torque[..6].iter().all(|t| (t - expected).abs() < 1e-12));
+        assert_eq!(torque[6], 0.0);
+    }
+
+    #[test]
     fn observed_installation_pose_sustains_continuous_cartesian_jog() {
         let q = [1.5576, -0.0350, 0.0102, -0.0217, 1.6217, 0.0088, 0.1133];
         let mut limits = limits();
@@ -2431,6 +2815,180 @@ mod tests {
                 check_bounds(&k, &i, &c);
             }
         }
+    }
+
+    #[test]
+    fn offset_tcp_jog_slows_toward_singularity_and_recovers_after_reversal() {
+        for side in ["right", "left"] {
+            let k = Kinematics::load(side).unwrap();
+            let tcp = Pose {
+                translation: [0.02, 0.0, 0.10],
+                ..Pose::identity()
+            };
+            let mut limits = rotation_diagnostic_limits();
+            limits.angular_speed = limits.linear_speed / k.reach_radius(&tcp);
+            for (elbow, sign) in [(-0.07, 1.0), (2.9, -1.0)] {
+                let q = [1.5576, -0.0350, 0.0102, elbow, 1.6217, 0.0088, -0.3];
+                let origin = k.fk(&q, &tcp).unwrap();
+                let path = CartesianPath {
+                    origin,
+                    axis: 1,
+                    frame: Frame::Tool,
+                };
+                let direction = path.axis_in_base().unwrap() * sign;
+                let target = |sign| {
+                    velocity(
+                        [0.0, sign * limits.linear_speed, 0.0, 0.0, 0.0, 0.0],
+                        Frame::Tool,
+                    )
+                };
+                let initial = StepInput {
+                    tcp,
+                    limits,
+                    dt: 0.01,
+                    smoothing: Some(SmoothingState {
+                        hold: None,
+                        acceleration: [0.0; 7],
+                        jerk: [trajectory::JOINT_JERK; 7],
+                        path: Some(path),
+                        stopping: false,
+                    }),
+                    ..input(q, target(sign))
+                };
+                let approach = k.step_jog(initial.clone(), q).unwrap().singularity_scale;
+                let exit = k
+                    .step_jog(
+                        StepInput {
+                            target: target(-sign),
+                            ..initial.clone()
+                        },
+                        q,
+                    )
+                    .unwrap()
+                    .singularity_scale;
+                assert!(
+                    approach + 0.2 < exit,
+                    "{side} elbow={elbow}: {approach}, {exit}"
+                );
+
+                let run = |scaled| {
+                    let mut sample = initial.clone();
+                    let mut anchor = q;
+                    let mut approach_travel = 0.0;
+                    let mut exit_travel = 0.0;
+                    let mut wrist_peak: f64 = 0.0;
+                    let mut lateral_peak: f64 = 0.0;
+                    let mut last_scale: f64 = 0.0;
+                    for tick in 0..410 {
+                        if tick == 400 {
+                            anchor = sample.reference;
+                        }
+                        if tick == 100 || tick == 400 {
+                            sample.target = target(-sign);
+                            sample.smoothing.as_mut().unwrap().stopping = false;
+                        } else if tick == 300 {
+                            sample.target = target(0.0);
+                            sample.smoothing.as_mut().unwrap().stopping = true;
+                        }
+                        let candidate = if scaled && !(300..400).contains(&tick) {
+                            let step = k.step_jog(sample.clone(), anchor).unwrap();
+                            if (1..100).contains(&tick) || (101..300).contains(&tick) {
+                                assert!((step.singularity_scale - last_scale).abs() < 0.08);
+                            }
+                            last_scale = step.singularity_scale;
+                            step.candidate
+                        } else {
+                            k.step(sample.clone()).unwrap()
+                        };
+                        check_bounds(&k, &sample, &candidate);
+                        let state = sample.smoothing.as_mut().unwrap();
+                        for i in 0..7 {
+                            assert!(
+                                (candidate.ddq[i] - state.acceleration[i]).abs()
+                                    <= state.jerk[i] * sample.dt + 1e-8
+                            );
+                        }
+                        let next = k.fk(&candidate.q, &tcp).unwrap();
+                        path.check(&next).unwrap();
+                        let delta =
+                            Vector3::from(next.translation) - Vector3::from(origin.translation);
+                        let progress = delta.dot(&direction);
+                        if tick < 100 {
+                            wrist_peak = wrist_peak
+                                .max(candidate.dq[5].abs())
+                                .max(candidate.dq[6].abs());
+                            lateral_peak = lateral_peak.max((delta - direction * progress).norm());
+                            approach_travel = progress;
+                        } else if tick == 299 {
+                            exit_travel = approach_travel - progress;
+                        } else if tick == 399 {
+                            assert!(candidate.dq.iter().all(|rate| rate.abs() < 1e-5));
+                        } else if tick == 409 {
+                            let previous = k.fk(&sample.reference, &tcp).unwrap();
+                            assert!(
+                                (Vector3::from(next.translation)
+                                    - Vector3::from(previous.translation))
+                                .dot(&direction)
+                                    < 0.0
+                            );
+                        }
+                        sample.reference = candidate.q;
+                        sample.measured = candidate.q;
+                        sample.previous_velocity = candidate.dq;
+                        state.acceleration = candidate.ddq;
+                    }
+                    (approach_travel, exit_travel, wrist_peak, lateral_peak)
+                };
+                let old = run(false);
+                let new = run(true);
+                println!(
+                    "{side} elbow={elbow}: approach scale {approach:.3}, exit scale {exit:.3}, (approach m, exit m, wrist rad/s, lateral m) {old:?} -> {new:?}"
+                );
+                assert!(new.0 > 0.0 && new.0 < old.0);
+                assert!(new.1 > old.1);
+                assert!(new.2 < old.2);
+                assert!(new.3 < old.3);
+            }
+        }
+    }
+
+    #[test]
+    fn jog_posture_anchor_biases_redundancy_without_losing_tcp_progress() {
+        let coaxial = planar_urdf().replace("xyz=\"1 0 0\"", "xyz=\"0 0 0\"");
+        let k = Kinematics::from_urdf(&coaxial).unwrap();
+        let reference = [0.025, -0.025, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let target_rate = 0.08;
+        let sample = StepInput {
+            previous_velocity: [target_rate / 7.0; 7],
+            smoothing: Some(SmoothingState {
+                hold: None,
+                acceleration: [0.0; 7],
+                jerk: [trajectory::JOINT_JERK; 7],
+                path: None,
+                stopping: false,
+            }),
+            ..input(
+                reference,
+                velocity([0.0, 0.0, 0.0, 0.0, 0.0, target_rate], Frame::Base),
+            )
+        };
+        let old = k.step(sample.clone()).unwrap();
+        let new = k.step_jog(sample.clone(), [0.0; 7]).unwrap();
+        check_bounds(&k, &sample, &new.candidate);
+        assert_eq!(new.singularity_scale, 1.0);
+        assert!((old.speed_scale - new.candidate.speed_scale).abs() < 1e-4);
+        assert!(new.candidate.dq[0] < old.dq[0] - 0.001);
+        assert!(new.candidate.dq[1] > old.dq[1] + 0.001);
+
+        let blocked = StepInput {
+            previous_velocity: [0.0; 7],
+            target: velocity([0.01, 0.0, 0.0, 0.0, 0.0, 0.0], Frame::Base),
+            ..sample
+        };
+        let step = k.step_jog(blocked, [0.0; 7]).unwrap();
+        assert!(step.singularity_scale < 1e-10);
+        assert_eq!(step.candidate.q, reference);
+        assert_eq!(step.candidate.speed_scale, 0.0);
     }
 
     #[test]

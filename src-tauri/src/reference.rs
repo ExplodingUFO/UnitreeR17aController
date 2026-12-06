@@ -45,6 +45,10 @@ pub struct Reference {
 pub enum Sampling {
     #[default]
     Integrated,
+    /// Ordinary continuous jog, with the limits used by the control planner.
+    ContinuousJog {
+        limits: MotionTuning,
+    },
     Absolute,
     Calibration {
         program: Arc<crate::calibration_path::Playback>,
@@ -254,7 +258,7 @@ impl Reference {
                     timing: self.timing(at, SampleStatus::Aligned),
                 });
             }
-            Sampling::Integrated => {}
+            Sampling::Integrated | Sampling::ContinuousJog { .. } => {}
         }
         let mut q = self.q;
         let mut dq = self.dq;

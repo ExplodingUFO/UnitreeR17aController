@@ -65,14 +65,15 @@
     function check(condition, message) {
       if (!condition) throw new Error(message);
     }
-    async function show(calibration) {
+    async function show(calibration, state = {}, hasControl = false) {
       const view = {
         online: true,
-        hasControl: false,
+        hasControl,
         snapshot: {
           ...emptySnapshot,
           phase: "ready",
           calibration,
+          ...state,
         },
       };
       await act(async () =>
@@ -95,6 +96,21 @@
       const target = button(text);
       check(target && !target.disabled, "缺少可用按钮 " + text);
       await act(async () => target.click());
+    }
+    async function importReport(report, name) {
+      await click("历史");
+      const file = new File([JSON.stringify(report)], name);
+      const transfer = new DataTransfer();
+      transfer.items.add(file);
+      const input = document.querySelector("input[type=file]");
+      input.files = transfer.files;
+      const contents = file.text();
+      file.text = () => contents;
+      await act(async () => {
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+        await contents;
+      });
+      return file;
     }
     function checkA() {
       check(
@@ -155,21 +171,10 @@
           "曲线和下载均来自 A",
         );
       }
-      await click("历史");
-      const file = new File(
-        [JSON.stringify({ ...reportA, message: originalMessage, fault: null })],
+      const file = await importReport(
+        { ...reportA, message: originalMessage, fault: null },
         "old.json",
       );
-      const transfer = new DataTransfer();
-      transfer.items.add(file);
-      const input = document.querySelector("input[type=file]");
-      input.files = transfer.files;
-      const contents = file.text();
-      file.text = () => contents;
-      await act(async () => {
-        input.dispatchEvent(new Event("change", { bubbles: true }));
-        await contents;
-      });
       check(
         document.querySelector(".calibration-report-message")?.textContent ===
           reportA.fault.message,
@@ -184,8 +189,372 @@
       );
     }
 
+    async function testOptimization() {
+      await act(async () => root.render(null));
+      const baseline = emptySnapshot.servo_tuning;
+      const recommended = structuredClone(baseline);
+      recommended.joints[0].kd *= 0.8;
+      const metrics = (ripple_rms) => ({
+        windows: 9,
+        velocity_rms: 0.02,
+        tracking_rms: 0.01,
+        tracking_peak: 0.04,
+        other_peak: 0,
+        valid_ms: 900,
+        smoothness: {
+          ripple_rms,
+          windows: 7,
+          bands: [
+            {
+              reference_velocity: 0.02,
+              measured_velocity: 0.019,
+              ripple_rms,
+              windows: 7,
+            },
+          ],
+        },
+        motion: {
+          source: "serial_tx_complete_feedback_receipt",
+          samples: 92,
+          start: { samples: 1, mean_ms: 52.5, max_ms: 52.5 },
+          pursuit_peak: 0.015,
+          peak_effort: 2.3,
+          hold: { samples: 9, position_bias: -0.02, effort_mean: -1.2 },
+        },
+      });
+      const trial = (index, phase, config, rms) => ({
+        index,
+        phase,
+        config,
+        axis: 0,
+        metrics: metrics(rms),
+      });
+      const report = {
+        ...reportA,
+        id: "auto",
+        fault: null,
+        outcome: "improved",
+        improvement: 0.25,
+        settings: { axis: 0, auto_optimize: true },
+        tool_payload: { mass_kg: 0.5, center_of_mass_m: [0.1, -0.05, 0] },
+        identification: [
+          {
+            axis: 0,
+            source: "feedback_effort_residual",
+            samples: 80,
+            positive: null,
+            negative: null,
+            inertia: 0.08,
+            hold_residual: { samples: 9, mean: -0.12, rms: 0.13 },
+            validation: {
+              training_samples: 80,
+              held_out_samples: 40,
+              basic_rmse: 0.04,
+              selected_rmse: 0.02,
+            },
+          },
+        ],
+        recommended,
+        trials: [
+          trial(0, "baseline", baseline, 0.05),
+          trial(1, "candidate_lower_kd", recommended, 0.02),
+          trial(2, "baseline_check", baseline, 0.04),
+          trial(3, "after", recommended, 0.03),
+        ],
+        choices: [
+          {
+            axis: 0,
+            baseline_index: 0,
+            candidate_index: 1,
+            after_index: 3,
+            velocity_change: 0,
+            tracking_change: 0,
+          },
+        ],
+      };
+      const commands = [];
+      api.command = async (kind, params, request_id) => {
+        commands.push({ kind, params, request_id });
+        return { status: "queued", request_id };
+      };
+      const program = {
+        origin: Array(7).fill(0),
+        joint_excursion: 0.2,
+        preview_id: "confirmed-preview",
+      };
+      api.previewCalibration = async () => ({ program, points: [] });
+      api.readCalibration = async () => report;
+      const state = {
+        phase: "ready",
+        enabled: true,
+        port: "mock",
+        generation: 10,
+        servo_tuning: baseline,
+      };
+      let terminal = null;
+      let reads = 0;
+      api.refreshState = async () => {
+        reads++;
+        return { ...state, calibration: terminal };
+      };
+      await show(null, state, true);
+      check(!button("确认并开始"), "生成预览前不能开始");
+      await click("生成预览");
+      check(!commands.length, "预览不会启动校准");
+      const firstStage = document.querySelector(
+        '[aria-label="预览阶段"] button',
+      );
+      check(
+        firstStage?.textContent.trim() === "J2" &&
+          firstStage.getAttribute("aria-pressed") === "true",
+        "逐轴预览从 J2 开始",
+      );
+      await click("确认并开始");
+      const start = commands[0];
+      check(
+        start.kind === "calibrate_start" &&
+          start.params.settings.auto_optimize === true &&
+          start.params.settings.cartesian === program,
+        "自动模式使用确认的预览",
+      );
+      report.request_id = start.request_id;
+      terminal = {
+        id: report.id,
+        request_id: start.request_id,
+        state: "completed",
+        stage: "done",
+        report,
+      };
+      state.servo_tuning = recommended;
+      await show(terminal, state, true);
+      const summary = () =>
+        document.querySelector(".calibration-report").textContent;
+      check(
+        summary().includes("至少改善 25.0%") &&
+          summary().includes("当前使用推荐参数") &&
+          summary().includes("降低阻尼 Kd"),
+        "采用状态、验证改善与所选方法",
+      );
+      const table = document.querySelector('[aria-label="每轴测量比较"]');
+      check(
+        table.textContent.includes("rad/s") &&
+          table.textContent.includes("0.04 → 0.03"),
+        "独立基线复测与调整后实测的速度误差波动",
+      );
+      const motion = document.querySelector('[aria-label="逐轴运动辨识"]');
+      const fit = document.querySelector('[aria-label="逐轴辨识留出验证"]');
+      check(
+        motion.querySelectorAll("tbody tr").length === 4 &&
+          motion.textContent.includes("52.5") &&
+          motion.textContent.includes("2.300") &&
+          motion.textContent.includes("1.146 → 1.089") &&
+          motion.querySelector("tbody tr").children[2].textContent === "—" &&
+          fit.textContent.includes("80 / 40") &&
+          fit.textContent.includes("0.040 → 0.020") &&
+          summary().includes("测试负载 0.500 kg"),
+        "显示各轮发送与反馈辨识、已知和缺失的证据及负载工况",
+      );
+      check(
+        commands.length === 1 && !button("重新采用推荐"),
+        "自动采用不再发送应用请求",
+      );
+      await click("恢复起始");
+      const restore = commands.at(-1);
+      check(
+        restore.kind === "configure_servo" &&
+          restore.params.config.joints[0].kd === baseline.joints[0].kd,
+        "仅按需恢复完整起始配置",
+      );
+      state.servo_tuning = baseline;
+      state.results = [
+        {
+          request_id: restore.request_id,
+          status: "accepted",
+          code: restore.kind,
+        },
+      ];
+      await show(terminal, state, true);
+      check(
+        summary().includes("当前使用起始参数") && !button("恢复起始"),
+        "状态随快照恢复",
+      );
+      await click("重新采用推荐");
+      const apply = commands.at(-1);
+      check(
+        apply.kind === "calibrate_apply" &&
+          apply.params.calibration_id === report.id &&
+          reads >= 2,
+        "重读状态后按当前报告重新采用",
+      );
+      state.servo_tuning = recommended;
+      state.results = [
+        { request_id: apply.request_id, status: "accepted", code: apply.kind },
+      ];
+      await show(terminal, state, true);
+      // The backend may have restored the configuration since the last event.
+      state.servo_tuning = baseline;
+      const commandCount = commands.length;
+      await click("恢复起始");
+      check(commands.length === commandCount, "即时状态已为目标时不重复发命令");
+      state.servo_tuning = recommended;
+      await show(null, state, true);
+      check(
+        summary().includes("历史报告，只读") &&
+          !summary().includes("当前使用") &&
+          !button("恢复起始") &&
+          !button("重新采用推荐"),
+        "历史报告即使配置相同也不推断为当前应用",
+      );
+
+      const manual = {
+        ...report,
+        id: "legacy",
+        settings: { axis: 0 },
+        identification: undefined,
+        tool_payload: undefined,
+        improvement: null,
+        trials: report.trials.map((t) => ({
+          ...t,
+          metrics: { ...t.metrics, smoothness: undefined, motion: undefined },
+        })),
+      };
+      api.readCalibration = async () => manual;
+      await show(
+        { ...terminal, id: manual.id, report: manual },
+        { ...state, servo_tuning: baseline },
+        true,
+      );
+      check(
+        button("应用推荐") &&
+          !button("重新采用推荐") &&
+          !summary().includes("速度误差波动 RMS") &&
+          !document.querySelector('[aria-label="逐轴运动辨识"]'),
+        "旧报告保留手动操作，缺失平稳性不补零",
+      );
+      const retained = {
+        ...report,
+        id: "retained",
+        recommended: null,
+        improvement: null,
+        outcome: "unchanged",
+      };
+      api.readCalibration = async () => retained;
+      await show(
+        { ...terminal, id: retained.id, report: retained },
+        { ...state, servo_tuning: baseline },
+        true,
+      );
+      check(
+        summary().includes("保留起始参数") &&
+          !button("应用推荐") &&
+          !button("重新采用推荐"),
+        "复测未确认改善时保留起始参数",
+      );
+      const partial = {
+        ...retained,
+        id: "imported-partial",
+        outcome: "cancelled",
+        trials: [
+          {
+            ...retained.trials[0],
+            metrics: {
+              ...metrics(0),
+              windows: 0,
+              valid_ms: 0,
+              smoothness: null,
+            },
+          },
+        ],
+        choices: [],
+      };
+      await importReport(partial, "partial.json");
+      check(
+        summary().includes("导入报告，只读") &&
+          document
+            .querySelector('[aria-label="逐轴运动辨识"]')
+            .textContent.includes("-1.146"),
+        "导入中断报告保留已测得的静差",
+      );
+    }
+
+    async function testLegacyCandidates() {
+      // J4 RMS values from report ae60ced2; older trials inherit settings.axis.
+      const values = [
+        [0.010828695, 0.005910436],
+        [0.010345783, 0.004638951],
+        [0.010688245, 0.003644117],
+        [0.010893931, 0.007077228],
+      ];
+      const trials = values.map(([velocity_rms, tracking_rms], index) => ({
+        index,
+        phase: index === 0 ? "baseline" : "candidate",
+        config: reportA.baseline,
+        metrics: {
+          windows: 184,
+          velocity_rms,
+          tracking_rms,
+          tracking_peak: 0.01,
+          other_peak: 0,
+          valid_ms: 20599,
+        },
+      }));
+      async function row(id, changes = {}) {
+        const report = {
+          ...reportA,
+          id,
+          settings: { axis: 3 },
+          choices: undefined,
+          trials,
+          outcome: "unchanged",
+          fault: null,
+          ...changes,
+        };
+        api.readCalibration = async () => report;
+        await show({
+          id,
+          request_id: id,
+          state: "completed",
+          stage: "done",
+          report,
+        });
+        return document.querySelector('[aria-label="每轴测量比较"] tbody tr')
+          .textContent;
+      }
+      const old = await row("old-candidates");
+      check(
+        old.includes("J4") &&
+          old.includes("0.339 → 0.209") &&
+          old.includes("实测候选 #2") &&
+          !old.includes("复测"),
+        "J4 缺少选择记录时显示实测候选 #2",
+      );
+      const auto = await row("auto-no-choice", {
+        settings: { axis: 3, auto_optimize: true },
+      });
+      check(
+        auto.includes("0.339 → —") && !auto.includes("实测候选"),
+        "自动报告不推断候选",
+      );
+      const choice = { axis: 3, baseline_index: 0, candidate_index: 1 };
+      const chosen = await row("recorded-choice", { choices: [choice] });
+      check(
+        chosen.includes("0.339 → 0.266") && chosen.includes("实测候选 #1"),
+        "显式选择优先",
+      );
+      const measured = await row("recorded-after", {
+        choices: [choice],
+        trials: [...trials, { ...trials[3], index: 4, phase: "after" }],
+      });
+      check(
+        measured.includes("0.339 → 0.405") && !measured.includes("实测候选"),
+        "优先展示实际复测",
+      );
+    }
+
     try {
       await run();
+      await testOptimization();
+      await testLegacyCandidates();
       document.querySelector("#result").value = "PASS";
     } catch (error) {
       document.querySelector("#result").value = "FAIL " + error.message;

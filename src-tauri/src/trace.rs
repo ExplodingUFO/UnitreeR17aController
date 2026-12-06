@@ -6,7 +6,7 @@ use crate::tuning::ServoTuning;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -68,6 +68,11 @@ pub enum TraceData {
     },
     Transmit {
         seq: u64,
+        /// Host write completion measured from the send-time sample, before turnaround.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completed_after_ns: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference: Option<TransmitReference>,
         #[serde(default)]
         tuning: Option<ServoSample>,
         /// Missing in captures made before send-time sampling was introduced.
@@ -99,6 +104,42 @@ pub enum TraceData {
         mode: u8,
         timeout: bool,
     },
+    /// Producer-only form. The recorder converts its receipt to the capture clock.
+    #[serde(skip)]
+    SerialFeedback {
+        joint: u8,
+        q: f64,
+        dq: f64,
+        tau: f64,
+        temperature: f64,
+        winding_temperature: f64,
+        voltage: f64,
+        error: u32,
+        mode: u8,
+        timeout: bool,
+        transmit_completed_at: Option<Instant>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct TransmitReference {
+    pub generation: u64,
+    pub epoch: u64,
+    pub tuning_revision: u64,
+    /// Time from the control publication's reference sample to the TX sample.
+    pub published_age_ns: Option<u64>,
+    pub fallback_hold: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<TransmitSegment>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransmitSegment {
+    TeachingPlayback,
+    CalibrationOriginal,
+    CalibrationHeld,
+    CalibrationResuming,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -130,6 +171,12 @@ pub struct TraceSummary {
 pub struct TraceSample {
     /// Original source Instant, relative to this capture's start (not dequeue time).
     pub at_us: u64,
+    /// Same source time as `at_us`, before rounding down to microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ns: Option<u64>,
+    /// RX's last observed successful batch boundary on this capture's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal_transmit_completed_at_ns: Option<u64>,
     #[serde(flatten)]
     pub data: TraceData,
 }
@@ -138,6 +185,199 @@ pub struct TraceSample {
 pub struct TraceRecording {
     pub trace: TraceSummary,
     pub samples: Vec<TraceSample>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MotionComparison {
+    pub time_source: &'static str,
+    pub by_joint: [JointMotionComparison; 7],
+}
+
+#[derive(Debug, Serialize)]
+pub struct JointMotionComparison {
+    pub joint: usize,
+    pub plan_to_wire: PositionComparison,
+    pub wire_to_feedback: PositionComparison,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PositionComparison {
+    pub pairs: usize,
+    pub elapsed_us: ElapsedQuantiles,
+    pub position_rms_rad: Option<f64>,
+    pub position_peak_abs_rad: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ElapsedQuantiles {
+    pub p50: Option<f64>,
+    pub p95: Option<f64>,
+    pub max: Option<f64>,
+}
+
+#[derive(Default)]
+struct PositionPairs {
+    elapsed_ns: Vec<u64>,
+    error_squared: f64,
+    peak_abs: f64,
+}
+
+impl PositionPairs {
+    fn add(&mut self, elapsed_ns: u64, error: f64) -> Result<(), String> {
+        self.error_squared += error.powi(2);
+        if !self.error_squared.is_finite() {
+            return Err("nonfinite motion comparison error".into());
+        }
+        self.peak_abs = self.peak_abs.max(error.abs());
+        self.elapsed_ns.push(elapsed_ns);
+        Ok(())
+    }
+
+    fn finish(mut self) -> PositionComparison {
+        self.elapsed_ns.sort_unstable();
+        let pairs = self.elapsed_ns.len();
+        let percentile = |percent: usize| {
+            (pairs > 0)
+                .then(|| self.elapsed_ns[(pairs * percent).div_ceil(100) - 1] as f64 / 1000.0)
+        };
+        PositionComparison {
+            pairs,
+            elapsed_us: ElapsedQuantiles {
+                p50: percentile(50),
+                p95: percentile(95),
+                max: percentile(100),
+            },
+            position_rms_rad: (pairs > 0).then(|| (self.error_squared / pairs as f64).sqrt()),
+            position_peak_abs_rad: (pairs > 0).then_some(self.peak_abs),
+        }
+    }
+}
+
+impl TraceRecording {
+    /// Compare the exact published plan to the encoded target, and the last
+    /// host-completed target observed at receipt to fresh servo feedback.
+    /// The feedback interval is host receipt age, not a device response delay.
+    pub fn motion_comparison(&self) -> Result<MotionComparison, String> {
+        const MAX_FEEDBACK_AGE_NS: u64 = 200_000_000;
+        let mut plans = BTreeMap::new();
+        for sample in &self.samples {
+            if let Some(at) = sample.at_ns {
+                if at / 1000 != sample.at_us {
+                    return Err("inconsistent trace source clocks".into());
+                }
+                if let TraceData::Control {
+                    seq,
+                    generation,
+                    servo_tuning_revision,
+                    q_ref,
+                    ..
+                } = &sample.data
+                {
+                    plans.insert((at, *seq, *generation, *servo_tuning_revision), q_ref);
+                }
+            }
+        }
+
+        let mut plan_to_wire: [PositionPairs; 7] =
+            std::array::from_fn(|_| PositionPairs::default());
+        let mut writes = BTreeMap::new();
+        for sample in &self.samples {
+            let (
+                Some(at),
+                TraceData::Transmit {
+                    completed_after_ns: Some(duration),
+                    seq,
+                    reference,
+                    mode,
+                    q_wire,
+                    ..
+                },
+            ) = (sample.at_ns, &sample.data)
+            else {
+                continue;
+            };
+            let completed_at = at
+                .checked_add(*duration)
+                .ok_or("transmit completion time overflow")?;
+            if writes.insert(completed_at, (mode, q_wire)).is_some() {
+                return Err("duplicate transmit completion time".into());
+            }
+            let Some(reference) = reference.filter(|_| *seq != 0) else {
+                continue;
+            };
+            let Some(plan_at) = reference
+                .published_age_ns
+                .and_then(|age| at.checked_sub(age))
+            else {
+                continue;
+            };
+            let Some(plan) = plans.get(&(
+                plan_at,
+                *seq,
+                reference.generation,
+                reference.tuning_revision,
+            )) else {
+                continue;
+            };
+            for (joint, pairs) in plan_to_wire.iter_mut().enumerate() {
+                if mode[joint] == 1 {
+                    pairs.add(completed_at - plan_at, q_wire[joint] - plan[joint])?;
+                }
+            }
+        }
+
+        let mut wire_to_feedback: [PositionPairs; 7] =
+            std::array::from_fn(|_| PositionPairs::default());
+        for sample in &self.samples {
+            let (
+                Some(at),
+                Some(completed_at),
+                TraceData::Feedback {
+                    joint,
+                    q,
+                    mode: 1,
+                    timeout: false,
+                    error: 0,
+                    ..
+                },
+            ) = (
+                sample.at_ns,
+                sample.causal_transmit_completed_at_ns,
+                sample.data,
+            )
+            else {
+                continue;
+            };
+            let joint = usize::from(joint);
+            let Some(pairs) = wire_to_feedback.get_mut(joint) else {
+                return Err("feedback joint must be 0..6".into());
+            };
+            let Some(elapsed) = at
+                .checked_sub(completed_at)
+                .filter(|age| *age <= MAX_FEEDBACK_AGE_NS)
+            else {
+                continue;
+            };
+            if let Some((mode, q_wire)) = writes.get(&completed_at)
+                && mode[joint] == 1
+            {
+                pairs.add(elapsed, q - q_wire[joint])?;
+            }
+        }
+
+        let mut summaries = plan_to_wire.into_iter().zip(wire_to_feedback).enumerate();
+        Ok(MotionComparison {
+            time_source: "host_write_and_read",
+            by_joint: std::array::from_fn(|_| {
+                let (joint, (plan, feedback)) = summaries.next().unwrap();
+                JointMotionComparison {
+                    joint,
+                    plan_to_wire: plan.finish(),
+                    wire_to_feedback: feedback.finish(),
+                }
+            }),
+        })
+    }
 }
 
 struct Slot {
@@ -429,11 +669,46 @@ impl Recorder {
             slot.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let (data, causal_transmit_completed_at_ns) = match data {
+            TraceData::SerialFeedback {
+                joint,
+                q,
+                dq,
+                tau,
+                temperature,
+                winding_temperature,
+                voltage,
+                error,
+                mode,
+                timeout,
+                transmit_completed_at,
+            } => (
+                TraceData::Feedback {
+                    joint,
+                    q,
+                    dq,
+                    tau,
+                    temperature,
+                    winding_temperature: Some(winding_temperature),
+                    voltage,
+                    error,
+                    mode,
+                    timeout,
+                },
+                transmit_completed_at
+                    .filter(|completed| *completed <= at)
+                    .and_then(|completed| nanos(self.0.origin, completed))
+                    .and_then(|completed| completed.checked_sub(start)),
+            ),
+            data => (data, None),
+        };
         let sample = Queued {
             token,
             position,
             sample: TraceSample {
                 at_us: (at_ns - start) / 1000,
+                at_ns: Some(at_ns - start),
+                causal_transmit_completed_at_ns,
                 data,
             },
         };
@@ -854,6 +1129,7 @@ fn finite(data: &TraceData) -> bool {
                 .all(|x| x.is_finite())
                 && winding_temperature.is_none_or(f64::is_finite)
         }
+        TraceData::SerialFeedback { .. } => unreachable!("producer-only trace data"),
     }
 }
 
@@ -1131,6 +1407,8 @@ mod tests {
     fn transmit(seq: u64) -> TraceData {
         TraceData::Transmit {
             seq,
+            completed_after_ns: None,
+            reference: None,
             tuning: None,
             timing: None,
             mode: [1; 7],
@@ -1259,6 +1537,82 @@ mod tests {
             }
         ));
         assert_eq!(serde_json::to_value(sample).unwrap(), legacy);
+    }
+
+    #[test]
+    fn motion_comparison_uses_publication_and_exact_receipts_across_repeats_and_drops() {
+        let directory = tempfile::tempdir().unwrap();
+        let recorder = Recorder::start(&directory.path().join("events.db")).unwrap();
+        let trace = recorder.trace_start(1000, "right", None).unwrap();
+        let start = start_time(&recorder);
+        let at = |ns| start + Duration::from_nanos(ns);
+        let tx = |published_age_ns, completed_after_ns, wire| {
+            let mut tx = transmit(42);
+            if let TraceData::Transmit {
+                completed_after_ns: completion,
+                reference,
+                q_wire,
+                mode,
+                ..
+            } = &mut tx
+            {
+                *completion = Some(completed_after_ns);
+                *reference = Some(TransmitReference {
+                    generation: 5,
+                    epoch: 8,
+                    tuning_revision: 0,
+                    published_age_ns: Some(published_age_ns),
+                    fallback_hold: false,
+                    segment: None,
+                });
+                *q_wire = [wire; 7];
+                mode[1] = 0;
+            }
+            tx
+        };
+        let rx = |joint, q, completed| TraceData::SerialFeedback {
+            joint,
+            q,
+            dq: 0.0,
+            tau: 0.0,
+            temperature: 28.0,
+            winding_temperature: 28.0,
+            voltage: 48.0,
+            error: 0,
+            mode: 1,
+            timeout: false,
+            transmit_completed_at: Some(at(completed)),
+        };
+
+        for (ns, data) in [
+            (3_350, rx(0, 0.45, 3_300)), // RX can enqueue before its TX trace.
+            (2_800, rx(0, 10.0, 2_900)), // Same microsecond as the future boundary.
+            (1_250, control(42)),
+            (2_000, tx(750, 900, 0.20)),
+            (3_100, tx(1850, 200, 0.40)), // Same sequence, different wire target.
+            (2_950, rx(0, 0.22, 2_900)),
+            (3_375, rx(1, 10.0, 3_300)), // TX disabled this joint.
+            (3_450, rx(0, 10.0, 3_400)), // The referenced TX row was dropped.
+            (3_500, feedback()),         // Legacy feedback, no receipt.
+        ] {
+            sample_until_queued(&recorder, at(ns), data);
+        }
+        recorder.trace_stop().unwrap();
+        wait_for(|| summary(&recorder, &trace.id).status == "complete");
+        let recording = recorder.trace_read(&trace.id).unwrap();
+        let report = recording.motion_comparison().unwrap();
+        assert_eq!(report.time_source, "host_write_and_read");
+        let axis = &report.by_joint[0];
+        assert_eq!(axis.plan_to_wire.pairs, 2);
+        assert_eq!(axis.plan_to_wire.elapsed_us.p50, Some(1.65));
+        assert_eq!(axis.plan_to_wire.elapsed_us.max, Some(2.05));
+        assert!((axis.plan_to_wire.position_rms_rad.unwrap() - 0.05_f64.sqrt()).abs() < 1e-12);
+        assert_eq!(axis.wire_to_feedback.pairs, 2);
+        assert_eq!(axis.wire_to_feedback.elapsed_us.p50, Some(0.05));
+        assert!((axis.wire_to_feedback.position_peak_abs_rad.unwrap() - 0.05).abs() < 1e-12);
+        assert_eq!(report.by_joint[1].plan_to_wire.pairs, 0);
+        assert_eq!(report.by_joint[1].wire_to_feedback.pairs, 0);
+        close(&recorder);
     }
 
     #[test]

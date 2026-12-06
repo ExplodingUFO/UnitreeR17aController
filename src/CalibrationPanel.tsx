@@ -43,11 +43,11 @@ export interface CalibrationPanelProps {
 }
 type Page = "settings" | "progress" | "result" | "curves" | "history";
 const previewStages: PreviewStage[] = [
+  ...[1, 0, 2, 3, 4, 5, 6].map((axis) => `joint:${axis}` as const),
   "xyz",
   "cartesian:0",
   "cartesian:1",
   "cartesian:2",
-  ...Array.from({ length: 7 }, (_, axis) => `joint:${axis}` as const),
   "return",
 ];
 const browseSeconds = 16;
@@ -73,11 +73,11 @@ const stages: Record<CalibrationStatus["stage"], string> = {
   cartesian_after: "末端路径 · 调整后",
   baseline: "逐轴采集摩擦",
   identifying: "拟合摩擦曲线",
-  candidate: "验证拟合参数",
+  candidate: "逐轴比较候选参数",
   baseline_check: "复测基线",
   validation: "整体对比",
   after: "整体对比",
-  restoring: "回到原位，恢复参数",
+  restoring: "回到原位",
   done: "测试结束",
 };
 const terminal = (status: CalibrationStatus) =>
@@ -103,7 +103,24 @@ const axisLabel = (report: CalibrationReport) =>
 function outcome(report: CalibrationReport) {
   if (report.outcome === "cancelled") return "测试已停止";
   if (report.outcome === "failed") return "测试未完成";
-  return report.recommended ? "测试完成，有推荐参数" : "测试完成，参数保持原样";
+  if (report.outcome === "insufficient") return "有效数据不足，保留起始参数";
+  if (report.outcome === "unchanged")
+    return report.settings.auto_optimize
+      ? "未确认平稳性改善，保留起始参数"
+      : "测试完成，保留起始参数";
+  if (report.outcome === "improved" && Number.isFinite(report.improvement)) {
+    const gain = `${(100 * report.improvement!).toFixed(1)}%`;
+    if (report.settings.auto_optimize)
+      return `同路径复测 · 所选轴至少改善 ${gain}`;
+    const retested = report.trials.some(
+      (trial) =>
+        (trial.phase === "after" && trial.metrics) ||
+        (trial.phase === "cartesian_after" &&
+          trial.metrics_by_joint?.some(Boolean)),
+    );
+    return `${retested ? "复测改善" : "报告改善"} ${gain}`;
+  }
+  return report.recommended ? "测试完成，有推荐参数" : "测试完成";
 }
 function change(before: number | undefined, after: number | undefined) {
   if (
@@ -137,77 +154,324 @@ function measuredAxes(report: CalibrationReport) {
         ).some((row) => row.before !== row.after)),
   );
 }
+function isCandidate(trial: CalibrationTrial) {
+  return trial.phase === "candidate" || trial.phase.startsWith("candidate_");
+}
+function legacyCandidate(
+  trials: CalibrationTrial[],
+  baseline: CalibrationTrial | undefined,
+  recommended: ServoTuning | null,
+) {
+  const before = baseline?.metrics;
+  if (!before || before.windows === 0) return;
+  const ratio = (value: number, reference: number) =>
+    reference > 0 ? value / reference : value === 0 ? 1 : Infinity;
+  let best: CalibrationTrial | undefined;
+  let bestScore = Infinity;
+  for (const trial of trials) {
+    const m = trial.metrics;
+    if (!isCandidate(trial) || trial === baseline || !m || m.windows === 0)
+      continue;
+    if (recommended && sameServoTuning(trial.config, recommended)) return trial;
+    const score =
+      0.6 * ratio(m.velocity_rms, before.velocity_rms) +
+      0.4 * ratio(m.tracking_rms, before.tracking_rms);
+    if (score < bestScore) {
+      best = trial;
+      bestScore = score;
+    }
+  }
+  return best;
+}
 function comparisonFor(report: CalibrationReport, axis: number) {
   const trials = calibrationTrials(report, axis);
   const choice = report.choices?.find((item) => item.axis === axis);
   const baseline =
+    trials.find(
+      (trial) =>
+        report.settings.auto_optimize && trial.phase === "baseline_check",
+    ) ??
     trials.find((trial) => trial.index === choice?.baseline_index) ??
     trials.find((trial) => trial.phase === "baseline") ??
     trials[0];
-  const candidates = trials.filter(
-    (trial) => trial !== baseline && trial.metrics,
+  const selected = trials.find(
+    (trial) => trial.index === choice?.candidate_index,
   );
-  const score = (trial: CalibrationTrial) => {
-    const b = baseline?.metrics,
-      m = trial.metrics;
-    if (!b || !m) return Infinity;
-    const velocity =
-      b.velocity_rms > 0
-        ? m.velocity_rms / b.velocity_rms
-        : m.velocity_rms === 0
-          ? 1
-          : Infinity;
-    const tracking =
-      b.tracking_rms > 0
-        ? m.tracking_rms / b.tracking_rms
-        : m.tracking_rms === 0
-          ? 1
-          : Infinity;
-    return 0.6 * velocity + 0.4 * tracking;
-  };
   const comparison =
     trials.find((trial) => trial.index === choice?.after_index) ??
     trials.find((trial) => trial.phase === "after") ??
-    trials.find((trial) => trial.index === choice?.candidate_index) ??
-    candidates.find(
-      (trial) =>
-        report.recommended && sameServoTuning(trial.config, report.recommended),
-    ) ??
-    candidates.reduce<CalibrationTrial | undefined>(
-      (best, trial) => (!best || score(trial) < score(best) ? trial : best),
-      undefined,
-    );
-  return { baseline, comparison };
+    selected ??
+    (!report.settings.auto_optimize && !choice
+      ? legacyCandidate(trials, baseline, report.recommended)
+      : undefined);
+  return { baseline, comparison, selected };
 }
+
+const candidateMethods = new Map([
+  ["candidate_stribeck", "双向 Stribeck"],
+  ["candidate_no_friction", "关闭摩擦补偿"],
+  ["candidate_lower_kd", "降低阻尼 Kd"],
+  ["candidate_lower_velocity_ff", "降低速度前馈"],
+  ["candidate_zero_velocity_ff", "关闭速度前馈"],
+]);
+function axisMethod(baseline: ServoTuning, config: ServoTuning, axis: number) {
+  const before = baseline.joints[axis],
+    after = config.joints[axis];
+  const methods: string[] = [];
+  const changes = calibrationParameters(before, after).filter(
+    (row) => row.before !== row.after,
+  );
+  if (
+    changes.some((row) => row.key !== "kd" && row.key !== "velocity_ff") ||
+    (baseline.friction_enabled !== config.friction_enabled &&
+      (after.stribeck?.enabled || after.coulomb > 0 || after.viscous > 0))
+  ) {
+    methods.push(
+      !config.friction_enabled || after.max_friction === 0
+        ? "关闭摩擦补偿"
+        : after.stribeck?.enabled
+          ? "双向 Stribeck"
+          : "库仑 / 黏性补偿",
+    );
+  }
+  if (before.kd !== after.kd) methods.push(`Kd ${before.kd} → ${after.kd}`);
+  if (before.velocity_ff !== after.velocity_ff)
+    methods.push(`速度前馈 ${before.velocity_ff} → ${after.velocity_ff}`);
+  return methods.join(" + ") || "保留原值";
+}
+function ripple(metrics?: CalibrationMetrics | null) {
+  return metrics?.smoothness && metrics.smoothness.windows > 0
+    ? metrics.smoothness.ripple_rms
+    : undefined;
+}
+const measurement = (value: number | null | undefined, digits = 3) =>
+  value != null && Number.isFinite(value) ? value.toFixed(digits) : "—";
+
+function MotionEvidence({ report }: { report: CalibrationReport }) {
+  const rounds = report.trials.filter(
+    (trial) => trial.axis != null && trial.metrics?.motion,
+  );
+  const fits = report.identification?.filter(
+    (fit) => fit.validation || fit.hold_residual,
+  );
+  const payload = report.tool_payload;
+  const hasPayload = payload && Array.isArray(payload.center_of_mass_m);
+  if (!rounds.length && !fits?.length && !hasPayload) return null;
+  const lag = (value: NonNullable<CalibrationMetrics["motion"]>["start"]) =>
+    value ? (
+      <>
+        {measurement(value.mean_ms, 1)}
+        <small>
+          峰值 {measurement(value.max_ms, 1)} · {value.samples} 次
+        </small>
+      </>
+    ) : (
+      "—"
+    );
+  return (
+    <details className="calibration-round-details">
+      <summary>
+        逐轴辨识 <small>延迟、追赶、稳速与力矩</small>
+      </summary>
+      {hasPayload && (
+        <p className="calibration-note">
+          测试负载 {measurement(payload.mass_kg)} kg · Link7 质心 (
+          {payload.center_of_mass_m
+            .map((value) => measurement(value))
+            .join(", ")}
+          ) m
+        </p>
+      )}
+      {rounds.length > 0 && (
+        <>
+          <p className="calibration-note">
+            延迟为实际发送完成与反馈接收之间的主机观测值，以两边各自移动 0.0005
+            rad 为判据。稳速显示相近同向速度窗口的下发 → 实测均值。
+          </p>
+          <div className="calibration-table-scroll">
+            <table
+              className="calibration-table calibration-rounds"
+              aria-label="逐轴运动辨识"
+            >
+              <thead>
+                <tr>
+                  <th>试验</th>
+                  <th>起步延迟 · ms</th>
+                  <th>换向延迟 · ms</th>
+                  <th>追赶峰值 · °/s</th>
+                  <th>稳速 · °/s</th>
+                  <th>峰值实测力矩 · Nm</th>
+                  <th>保持静差 · °</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rounds.map((trial) => {
+                  const axis = trial.axis!;
+                  const motion = trial.metrics!.motion!;
+                  const speedBands = trial.metrics?.smoothness?.bands;
+                  const bands = (Array.isArray(speedBands) ? speedBands : [])
+                    .filter(
+                      (band) =>
+                        Number.isFinite(band?.reference_velocity) &&
+                        Number.isFinite(band?.measured_velocity),
+                    )
+                    .sort(
+                      (a, b) => a.reference_velocity - b.reference_velocity,
+                    );
+                  return (
+                    <tr key={trial.index}>
+                      <th>
+                        J{axis + 1} ·{" "}
+                        {calibrationTrialLabel(report, trial, axis)}
+                      </th>
+                      <td>{lag(motion.start)}</td>
+                      <td>{lag(motion.reversal)}</td>
+                      <td>{degrees(motion.pursuit_peak)}</td>
+                      <td>
+                        {bands.length
+                          ? bands.map((band) => (
+                              <div
+                                key={band.reference_velocity}
+                                title={`${band.windows} 对窗口`}
+                              >
+                                {degrees(band.reference_velocity)} →{" "}
+                                {degrees(band.measured_velocity)}
+                              </div>
+                            ))
+                          : "—"}
+                      </td>
+                      <td>{measurement(motion.peak_effort)}</td>
+                      <td>
+                        {degrees(motion.hold?.position_bias)}
+                        {motion.hold && (
+                          <small>
+                            {motion.hold.samples} 点 ·{" "}
+                            {measurement(motion.hold.effort_mean)} Nm
+                          </small>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+      {!!fits?.length && (
+        <>
+          <p className="calibration-note">
+            力矩残差 = 实测力矩 −
+            当前姿态的模型重力力矩。稳速段用于验证摩擦拟合，加减速段用于估计有效惯量。
+          </p>
+          <div className="calibration-table-scroll">
+            <table
+              className="calibration-table calibration-rounds"
+              aria-label="逐轴辨识留出验证"
+            >
+              <thead>
+                <tr>
+                  <th>关节</th>
+                  <th>保持残差均值 / RMS · Nm</th>
+                  <th>训练 / 留出点数</th>
+                  <th>留出 RMSE · Nm</th>
+                  <th>有效惯量 · kg·m²</th>
+                </tr>
+              </thead>
+              <tbody>
+                {fits.map(
+                  ({ axis, hold_residual: hold, validation, inertia }) => (
+                    <tr key={axis}>
+                      <th>J{axis + 1}</th>
+                      <td>
+                        {hold ? (
+                          <>
+                            {measurement(hold.mean)} / {measurement(hold.rms)}{" "}
+                            <small>{hold.samples} 点</small>
+                          </>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td>
+                        {validation
+                          ? `${validation.training_samples} / ${validation.held_out_samples}`
+                          : "—"}
+                      </td>
+                      <td>
+                        {validation?.selected_rmse != null
+                          ? `${measurement(validation.basic_rmse)} → ${measurement(validation.selected_rmse)}`
+                          : "数据不足"}
+                      </td>
+                      <td>{inertia > 0 ? measurement(inertia, 5) : "—"}</td>
+                    </tr>
+                  ),
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </details>
+  );
+}
+
 function MetricComparison({
   before,
   after,
   field,
 }: {
-  before: CalibrationMetrics | null | undefined;
-  after: CalibrationMetrics | null | undefined;
-  field: "tracking_rms" | "velocity_rms" | "tracking_peak";
+  before?: CalibrationMetrics | null;
+  after?: CalibrationMetrics | null;
+  field:
+    | "tracking_rms"
+    | "velocity_rms"
+    | "tracking_peak"
+    | "smoothness"
+    | "peak_effort";
 }) {
+  const isRipple = field === "smoothness";
+  const value = (metrics?: CalibrationMetrics | null) => {
+    if (field === "peak_effort") return metrics?.motion?.peak_effort;
+    if (!metrics?.windows) return undefined;
+    return field === "smoothness" ? ripple(metrics) : metrics[field];
+  };
+  const a = value(before);
+  const b = value(after);
+  const display = (value?: number) =>
+    field === "peak_effort"
+      ? measurement(value)
+      : isRipple
+        ? value == null
+          ? "—"
+          : Number(value.toPrecision(3)).toString()
+        : degrees(value);
   return (
-    <td>
+    <td
+      title={
+        isRipple
+          ? `有效窗口对：${before?.smoothness?.windows ?? "—"} → ${after?.smoothness?.windows ?? "—"}`
+          : undefined
+      }
+    >
       <span>
-        {degrees(before?.[field])} → {degrees(after?.[field])}
+        {display(a)} → {display(b)}
       </span>
-      <Change value={change(before?.[field], after?.[field])} />
+      <Change value={change(a, b)} />
     </td>
   );
 }
 function ReportDetails({
   report,
-  local,
+  source,
   applied,
-  restored,
+  atBaseline,
   onCurves,
 }: {
   report: CalibrationReport;
-  local: boolean;
+  source: "session" | "history" | "import";
   applied: boolean;
-  restored: boolean;
+  atBaseline: boolean;
   onCurves: () => void;
 }) {
   const axes = measuredAxes(report);
@@ -235,16 +499,39 @@ function ReportDetails({
     lastTrial && stages[lastTrial.phase as CalibrationStatus["stage"]];
   const beforeMetrics = cartesianBefore?.metrics_by_joint;
   const afterMetrics = cartesianAfter?.metrics_by_joint;
-  const cartesianAxes = Array.from({ length: 7 }, (_, axis) => axis).filter(
-    (axis) => beforeMetrics?.[axis] || afterMetrics?.[axis],
+  const comparisonRows = Array.from({ length: 7 }, (_, axis) => {
+    const { baseline, comparison, selected } = comparisonFor(report, axis);
+    const before = hasCartesian ? beforeMetrics?.[axis] : baseline?.metrics;
+    const after = hasCartesian ? afterMetrics?.[axis] : comparison?.metrics;
+    const candidate =
+      !hasCartesian && comparison && isCandidate(comparison)
+        ? comparison
+        : selected;
+    const config = candidate?.config ?? report.recommended;
+    const method = config
+      ? (candidateMethods.get(candidate?.phase ?? "") ??
+        axisMethod(report.baseline, config, axis))
+      : report.outcome === "unchanged"
+        ? "保留原值"
+        : "—";
+    return { axis, before, after, method, comparison };
+  }).filter((row) => axes.includes(row.axis) || row.before || row.after);
+  const hasSmoothness = comparisonRows.some(
+    (row) => row.before?.smoothness || row.after?.smoothness,
   );
-  const pairedCartesian =
-    !!beforeMetrics?.some(Boolean) && !!afterMetrics?.some(Boolean);
+  const hasPeakEffort = comparisonRows.some(
+    (row) =>
+      row.before?.motion?.peak_effort != null ||
+      row.after?.motion?.peak_effort != null,
+  );
+  const hasRoundSmoothness = report.trials.some(
+    (trial) => trial.metrics?.smoothness,
+  );
   const hasJointStatistics = report.trials.some(
     (trial) =>
       trial.space !== "cartesian" &&
       !trial.phase.startsWith("cartesian_") &&
-      trial.metrics,
+      trial.metrics?.windows,
   );
   const deltas = report.baseline.joints.flatMap((before, axis) =>
     calibrationParameters(before, report.recommended?.joints[axis])
@@ -264,7 +551,12 @@ function ReportDetails({
         <div>
           <small>
             {axisLabel(report)} · {timestamp(report.created_at_ms)}
-            {local ? " · 导入报告，只读" : ""}
+            {report.settings.auto_optimize ? " · 自动优化" : ""}
+            {source === "session"
+              ? " · 本次连接"
+              : source === "import"
+                ? " · 导入报告，只读"
+                : " · 历史报告，只读"}
           </small>
           <h3>{outcome(report)}</h3>
         </div>
@@ -278,17 +570,18 @@ function ReportDetails({
               : "统计报告"}
         </small>
       </div>
-      <p className="calibration-report-message">
-        {["failed", "cancelled"].includes(report.outcome)
-          ? report.message
-          : report.recommended
-            ? applied
-              ? "已应用本次推荐参数。"
-              : restored
-                ? "已恢复起始参数。"
-                : "推荐参数待应用。"
-            : "各轮测量已保留，可查看每轴的变化与曲线。"}
-      </p>
+      {(["failed", "cancelled"].includes(report.outcome) ||
+        (source === "session" && report.recommended)) && (
+        <p className="calibration-report-message">
+          {["failed", "cancelled"].includes(report.outcome)
+            ? report.message
+            : applied
+              ? "当前使用推荐参数。"
+              : atBaseline
+                ? "当前使用起始参数。"
+                : "当前使用其他伺服参数。"}
+        </p>
+      )}
       {(recordedCount > 0 ||
         !!report.identification?.length ||
         report.fault) && (
@@ -384,135 +677,88 @@ function ReportDetails({
           )}
         </>
       )}
-      {hasCartesian && cartesianAxes.length > 0 && (
+      {comparisonRows.length > 0 && (
         <>
           <h4 className="calibration-section-label">
-            {pairedCartesian ? "末端动作前后对照" : "末端动作已录统计"}{" "}
-            <small>
-              {pairedCartesian
-                ? "同一条路径 · 七轴实测响应 · 调整前 → 调整后"
-                : "已采集的关节响应"}
-            </small>
+            {hasCartesian ? "同一末端路径 · 七轴对照" : "逐轴试验对照"}
+            <small>{hasCartesian ? "调整前 → 复测" : "基线 → 对照轮次"}</small>
           </h4>
           <div className="calibration-table-scroll">
             <table
-              className="calibration-table calibration-cartesian-results"
-              aria-label="末端动作七轴前后对照"
+              className="calibration-table calibration-axis-results"
+              aria-label={
+                hasCartesian ? "末端动作七轴前后对照" : "每轴测量比较"
+              }
             >
               <thead>
                 <tr>
-                  <th>关节</th>
+                  <th>
+                    {report.recommended ? "关节 / 推荐方法" : "关节 / 候选方法"}
+                  </th>
                   <th>跟随 RMS · °</th>
                   <th>速度 RMS · °/s</th>
+                  {hasSmoothness && <th>速度误差波动 RMS · rad/s</th>}
                   <th>跟随峰值 · °</th>
+                  {hasPeakEffort && <th>峰值实测力矩 · Nm</th>}
                 </tr>
               </thead>
               <tbody>
-                {cartesianAxes.map((axis) => (
-                  <tr key={axis}>
-                    <th>J{axis + 1}</th>
-                    {pairedCartesian ? (
+                {comparisonRows.map(
+                  ({ axis, before, after, method, comparison }) => (
+                    <tr key={axis}>
+                      <th>
+                        <b>J{axis + 1}</b>
+                        <small>{method}</small>
+                        {!hasCartesian && comparison && (
+                          <small>
+                            {isCandidate(comparison)
+                              ? `实测候选 #${comparison.index}`
+                              : calibrationTrialLabel(report, comparison, axis)}
+                          </small>
+                        )}
+                      </th>
                       <MetricComparison
-                        before={cartesianBefore?.metrics_by_joint?.[axis]}
-                        after={cartesianAfter?.metrics_by_joint?.[axis]}
+                        before={before}
+                        after={after}
                         field="tracking_rms"
                       />
-                    ) : (
-                      <td>
-                        {degrees(
-                          (afterMetrics?.[axis] ?? beforeMetrics?.[axis])
-                            ?.tracking_rms,
-                        )}
-                      </td>
-                    )}
-                    {pairedCartesian ? (
                       <MetricComparison
-                        before={cartesianBefore?.metrics_by_joint?.[axis]}
-                        after={cartesianAfter?.metrics_by_joint?.[axis]}
+                        before={before}
+                        after={after}
                         field="velocity_rms"
                       />
-                    ) : (
-                      <td>
-                        {degrees(
-                          (afterMetrics?.[axis] ?? beforeMetrics?.[axis])
-                            ?.velocity_rms,
-                        )}
-                      </td>
-                    )}
-                    {pairedCartesian ? (
+                      {hasSmoothness && (
+                        <MetricComparison
+                          before={before}
+                          after={after}
+                          field="smoothness"
+                        />
+                      )}
                       <MetricComparison
-                        before={cartesianBefore?.metrics_by_joint?.[axis]}
-                        after={cartesianAfter?.metrics_by_joint?.[axis]}
+                        before={before}
+                        after={after}
                         field="tracking_peak"
                       />
-                    ) : (
-                      <td>
-                        {degrees(
-                          (afterMetrics?.[axis] ?? beforeMetrics?.[axis])
-                            ?.tracking_peak,
-                        )}
-                      </td>
-                    )}
-                  </tr>
-                ))}
+                      {hasPeakEffort && (
+                        <MetricComparison
+                          before={before}
+                          after={after}
+                          field="peak_effort"
+                        />
+                      )}
+                    </tr>
+                  ),
+                )}
               </tbody>
             </table>
           </div>
         </>
       )}
-      {!hasCartesian && hasJointStatistics && axes.length > 0 && (
-        <div className="calibration-table-scroll">
-          <table
-            className="calibration-table calibration-axis-results"
-            aria-label="每轴测量比较"
-          >
-            <thead>
-              <tr>
-                <th>关节 / 对比</th>
-                <th>跟随 RMS · °</th>
-                <th>速度 RMS · °/s</th>
-                <th>跟随峰值 · °</th>
-              </tr>
-            </thead>
-            <tbody>
-              {axes.map((axis) => {
-                const { baseline, comparison } = comparisonFor(report, axis);
-                return (
-                  <tr key={axis}>
-                    <th>
-                      <b>J{axis + 1}</b>
-                      <small>
-                        {comparison
-                          ? calibrationTrialLabel(report, comparison, axis)
-                          : "仅基线"}
-                      </small>
-                    </th>
-                    <MetricComparison
-                      before={baseline?.metrics}
-                      after={comparison?.metrics}
-                      field="tracking_rms"
-                    />
-                    <MetricComparison
-                      before={baseline?.metrics}
-                      after={comparison?.metrics}
-                      field="velocity_rms"
-                    />
-                    <MetricComparison
-                      before={baseline?.metrics}
-                      after={comparison?.metrics}
-                      field="tracking_peak"
-                    />
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      )}
+      <MotionEvidence report={report} />
       {hasJointStatistics ? (
         <details className="calibration-round-details" open={!hasCartesian}>
           <summary>
-            关节测量 <small>采集与拟合参数验证</small>
+            关节测量 <small>基线与候选参数</small>
           </summary>
           <div className="calibration-table-scroll">
             <table
@@ -525,6 +771,7 @@ function ReportDetails({
                   <th>跟随 RMS · °</th>
                   <th>速度 RMS · °/s</th>
                   <th>跟随峰值 · °</th>
+                  {hasRoundSmoothness && <th>速度误差波动 RMS · rad/s</th>}
                   <th>有效时间 · s</th>
                 </tr>
               </thead>
@@ -541,6 +788,9 @@ function ReportDetails({
                       axis == null
                         ? null
                         : comparisonFor(report, axis).baseline;
+                    const measured = trial.metrics?.windows
+                      ? trial.metrics
+                      : undefined;
                     return (
                       <tr
                         key={`${trial.index}:${axis ?? "all"}:${trial.phase}`}
@@ -555,36 +805,43 @@ function ReportDetails({
                                 : trial.phase === "baseline_check"
                                   ? "基线复测"
                                   : trial.phase === "candidate"
-                                    ? "拟合参数"
+                                    ? "候选参数"
                                     : "整体对照"
                             : calibrationTrialLabel(report, trial, axis)}
                         </th>
                         <td>
-                          {degrees(trial.metrics?.tracking_rms)}
+                          {degrees(measured?.tracking_rms)}
                           {trial !== baseline && (
                             <Change
                               value={change(
                                 baseline?.metrics?.tracking_rms,
-                                trial.metrics?.tracking_rms,
+                                measured?.tracking_rms,
                               )}
                             />
                           )}
                         </td>
                         <td>
-                          {degrees(trial.metrics?.velocity_rms)}
+                          {degrees(measured?.velocity_rms)}
                           {trial !== baseline && (
                             <Change
                               value={change(
                                 baseline?.metrics?.velocity_rms,
-                                trial.metrics?.velocity_rms,
+                                measured?.velocity_rms,
                               )}
                             />
                           )}
                         </td>
-                        <td>{degrees(trial.metrics?.tracking_peak)}</td>
+                        <td>{degrees(measured?.tracking_peak)}</td>
+                        {hasRoundSmoothness && (
+                          <td
+                            title={`有效窗口对：${trial.metrics?.smoothness?.windows ?? "—"}`}
+                          >
+                            {ripple(trial.metrics)?.toPrecision(3) ?? "—"}
+                          </td>
+                        )}
                         <td>
-                          {trial.metrics
-                            ? (trial.metrics.valid_ms / 1000).toFixed(1)
+                          {measured
+                            ? (measured.valid_ms / 1000).toFixed(1)
                             : "—"}
                         </td>
                       </tr>
@@ -743,7 +1000,7 @@ export default function CalibrationPanel({
   const previewRequest = useRef<AbortController | null>(null);
   const [previewProgress, setPreviewProgress] = useState(0.25);
   const [previewPlaying, setPreviewPlaying] = useState(false);
-  const [previewStage, setPreviewStage] = useState<PreviewStage>("cartesian:0");
+  const [previewStage, setPreviewStage] = useState<PreviewStage>("joint:1");
   const [envelope, setEnvelope] = useState<PreviewEnvelope | null>(null);
   const selectedPoints = useMemo(
     () => (preview ? stagePoints(preview, previewStage) : []),
@@ -811,7 +1068,10 @@ export default function CalibrationPanel({
       setPreviewStage(stage);
       return;
     }
-    const candidates = [stage, ...previewStages.slice(1), "xyz" as const];
+    const candidates = [
+      stage,
+      ...previewStages.filter((candidate) => candidate !== stage),
+    ];
     const visibleStage =
       candidates.find((candidate) => {
         const points = stagePoints(data, candidate);
@@ -912,8 +1172,19 @@ export default function CalibrationPanel({
       : (details[selectedSummary.id] ?? selectedSummary)
     : null;
   const reportId = report?.id ?? null;
+  const currentReport =
+    !!report &&
+    !local &&
+    view.online &&
+    !["disconnected", "connecting", "closing"].includes(s.phase) &&
+    !!status &&
+    terminal(status) &&
+    status.report?.id === report.id;
+  const atBaseline =
+    currentReport && sameServoTuning(s.servo_tuning, report.baseline);
   const recommendedApplied =
-    !!report?.recommended &&
+    currentReport &&
+    !!report.recommended &&
     sameServoTuning(s.servo_tuning, report.recommended);
   const completedKey =
     status && terminal(status)
@@ -1088,10 +1359,7 @@ export default function CalibrationPanel({
       sameServoTuning(s.servo_tuning, request.config)
     ) {
       setPending(null);
-      setFeedback({
-        text: request.kind === "restore" ? "起始参数已恢复" : "推荐参数已应用",
-        tone: "success",
-      });
+      setFeedback(null);
       return;
     }
     if (
@@ -1315,22 +1583,18 @@ export default function CalibrationPanel({
               ? "运动偏好须为正数"
               : jointSpeedsError;
   // The current report and servo config are sufficient; TCP/pose changes do not invalidate tuning.
-  const applyReason =
-    local || reportId !== status?.report?.id
-      ? "历史报告仅供查看"
-      : !report?.recommended
-        ? "本次参数保持原样"
-        : idleReason ||
-          (busy ? "等待当前请求完成" : "") ||
-          (recommendedApplied ? "推荐参数已应用" : "");
-  const restoreReason =
-    local || reportId !== status?.report?.id
-      ? "历史报告仅供查看"
+  const applyReason = !currentReport
+    ? "历史报告仅供查看"
+    : !report?.recommended
+      ? "本次参数保持原样"
       : idleReason ||
         (busy ? "等待当前请求完成" : "") ||
-        (report && sameServoTuning(s.servo_tuning, report.baseline)
-          ? "已是起始参数"
-          : "");
+        (recommendedApplied ? "推荐参数已应用" : "");
+  const restoreReason = !currentReport
+    ? "历史报告仅供查看"
+    : idleReason ||
+      (busy ? "等待当前请求完成" : "") ||
+      (atBaseline ? "已是起始参数" : "");
   function stop() {
     const id =
       status?.request_id ??
@@ -1379,7 +1643,7 @@ export default function CalibrationPanel({
         context: previewContext,
         settings: previewSettings,
       });
-      chooseStage("cartesian:0", data);
+      chooseStage("joint:1", data);
     } catch (error) {
       if (!controller.signal.aborted && alive.current) {
         let reason = error instanceof Error ? error.message : "请重试";
@@ -1398,10 +1662,10 @@ export default function CalibrationPanel({
       if (!controller.signal.aborted && alive.current) setPreviewBusy(false);
     }
   }
-  function send(kind: Pending["kind"]) {
+  async function send(kind: Pending["kind"]) {
     if (
       !open ||
-      pendingRef.current ||
+      Boolean(pendingRef.current) ||
       (kind === "start"
         ? startReason
         : kind === "restore"
@@ -1432,8 +1696,40 @@ export default function CalibrationPanel({
       setSelection(null);
       setPage("progress");
     }
-    void api
-      .command(
+    if (kind !== "start") {
+      try {
+        const fresh = await api.refreshState();
+        if (
+          !alive.current ||
+          pendingRef.current?.id !== id ||
+          latest.current.connection !== connection
+        )
+          return;
+        if (
+          fresh.calibration?.report?.id !== reportId ||
+          fresh.generation !== request.generation ||
+          fresh.action ||
+          !["ready", "disabled"].includes(fresh.phase)
+        ) {
+          throw new Error("控制状态已变化，请核对当前参数");
+        }
+        if (sameServoTuning(fresh.servo_tuning, request.config)) {
+          setPending(null);
+          return;
+        }
+      } catch (error) {
+        if (alive.current && pendingRef.current?.id === id) {
+          setPending(null);
+          setFeedback({
+            text: error instanceof Error ? error.message : "读取当前参数失败",
+            tone: "error",
+          });
+        }
+        return;
+      }
+    }
+    try {
+      const ack = await api.command(
         kind === "start"
           ? "calibrate_start"
           : kind === "restore"
@@ -1442,6 +1738,7 @@ export default function CalibrationPanel({
         kind === "start"
           ? {
               settings: {
+                auto_optimize: true,
                 cartesian: preview!.program,
                 speeds: jointSpeeds,
                 max_friction: frictionBudget,
@@ -1452,46 +1749,50 @@ export default function CalibrationPanel({
             : { calibration_id: reportId },
         id,
         s.generation,
+      );
+      if (
+        kind !== "start" &&
+        alive.current &&
+        latest.current.connection === connection
       )
-      .then((ack) => {
-        if (
-          !alive.current ||
-          pendingRef.current?.id !== id ||
-          latest.current.connection !== connection
-        )
-          return;
-        if (ack.request_id !== id || ack.status !== "queued") {
-          setPending({ ...pendingRef.current, uncertain: true });
-          setFeedback({ text: "请求尚未确认，正在等待状态", tone: "info" });
+        void api.refreshState().catch(() => {});
+      if (
+        !alive.current ||
+        pendingRef.current?.id !== id ||
+        latest.current.connection !== connection
+      )
+        return;
+      if (ack.request_id !== id || ack.status !== "queued") {
+        setPending({ ...pendingRef.current, uncertain: true });
+        setFeedback({ text: "请求尚未确认，正在等待状态", tone: "info" });
+      }
+    } catch (error) {
+      if (
+        !alive.current ||
+        pendingRef.current?.id !== id ||
+        latest.current.connection !== connection
+      )
+        return;
+      if (
+        error instanceof ApiError &&
+        error.notQueued &&
+        !pendingRef.current.accepted
+      ) {
+        setPending(null);
+        if (kind === "start") {
+          if (error.code === "stale_preview") setGenerated(null);
+          setRun(null);
+          setPage("settings");
         }
-      })
-      .catch((error) => {
-        if (
-          !alive.current ||
-          pendingRef.current?.id !== id ||
-          latest.current.connection !== connection
-        )
-          return;
-        if (
-          error instanceof ApiError &&
-          error.notQueued &&
-          !pendingRef.current.accepted
-        ) {
-          setPending(null);
-          if (kind === "start") {
-            if (error.code === "stale_preview") setGenerated(null);
-            setRun(null);
-            setPage("settings");
-          }
-          setFeedback({ text: error.message, tone: "info" });
-        } else {
-          setPending({ ...pendingRef.current, uncertain: true });
-          setFeedback({
-            text: `${kind === "start" ? "启动" : kind === "restore" ? "恢复" : "应用"}未确认：${error instanceof Error ? error.message : "请求失败"}`,
-            tone: "info",
-          });
-        }
-      });
+        setFeedback({ text: error.message, tone: "info" });
+      } else {
+        setPending({ ...pendingRef.current, uncertain: true });
+        setFeedback({
+          text: `${kind === "start" ? "启动" : kind === "restore" ? "恢复" : "应用"}未确认：${error instanceof Error ? error.message : "请求失败"}`,
+          tone: "info",
+        });
+      }
+    }
   }
   async function importReport(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
@@ -1543,9 +1844,10 @@ export default function CalibrationPanel({
     status?.progress ??
       (s.action?.mode === "calibration" ? s.action.progress : 0),
   );
-  const progressTitle =
-    stopPending || status?.state === "stopping"
-      ? "正在停止并恢复参数"
+  const progressTitle = stopPending
+    ? "正在停止并恢复参数"
+    : status?.state === "stopping"
+      ? "正在结束校准"
       : pending?.kind === "start"
         ? pending.uncertain
           ? "等待启动确认"
@@ -1563,11 +1865,9 @@ export default function CalibrationPanel({
     feedback?.text ||
     (page === "settings"
       ? preview
-        ? startReason || "测试完成后恢复起始参数"
+        ? startReason || "复测改善后自动采用，否则保留起始参数"
         : previewReason || "预览路径后确认开始"
-      : page === "result" && report?.recommended
-        ? applyReason || "点击“应用推荐”采用本次建议。"
-        : "");
+      : "");
   const historyEntries = [
     ...localReports.map((item) => ({ report: item.report, local: true })),
     ...shownHistory.map((item) => ({ report: item, local: false })),
@@ -1648,8 +1948,10 @@ export default function CalibrationPanel({
             <div className="calibration-start">
               <div className="calibration-intro">
                 <small>XYZ 末端动作 + J1–J7 关节试验</small>
-                <h3>一键校准摩擦</h3>
-                <p>双向多速度采集，拟合逐轴 Stribeck 曲线。</p>
+                <h3>自动低速优化</h3>
+                <p>
+                  比较逐轴摩擦补偿，并在波动最大的轴试调阻尼 Kd 和速度前馈。
+                </p>
                 <details className="calibration-advanced">
                   <summary>
                     高级设置 <small>行程 / 速度 / 幅值</small>
@@ -1759,11 +2061,7 @@ export default function CalibrationPanel({
                 </details>
                 <ol className="calibration-plan">
                   <li>
-                    <b>末端动作 · 调整前</b>
-                    <span>基座 X → Y → Z 往返</span>
-                  </li>
-                  <li>
-                    <b>双向采集 · 拟合与验证</b>
+                    <b>逐轴采集 · 从 J2 开始</b>
                     <span>
                       单侧最多{" "}
                       {preview
@@ -1774,12 +2072,15 @@ export default function CalibrationPanel({
                     </span>
                   </li>
                   <li>
-                    <b>同路径 · 调整后</b>
-                    <span>末端复测，恢复原位与起始参数</span>
+                    <b>末端基线 · 基座 XYZ 往返</b>
+                    <span>记录调整前的七轴响应</span>
+                  </li>
+                  <li>
+                    <b>逐轴选参 · 同路径复测</b>
+                    <span>对比速度波动、位置偏差和峰值扭矩</span>
                   </li>
                 </ol>
                 <p className="calibration-note">
-                  Kd / 速度前馈保持原值 ·{" "}
                   {frictionBudget == null
                     ? "自动补偿幅值"
                     : `补偿幅值 ${frictionBudget} Nm`}
@@ -1995,10 +2296,12 @@ export default function CalibrationPanel({
                     data-active={
                       status?.stage === stage ||
                       (stage === "cartesian_after" &&
-                        ["validation", "after"].includes(status?.stage ?? ""))
+                        ["baseline_check", "validation", "after"].includes(
+                          status?.stage ?? "",
+                        ))
                     }
                   >
-                    {stages[stage]}
+                    {stage === "cartesian_after" ? "同路径复测" : stages[stage]}
                   </li>
                 ))}
               </ol>
@@ -2031,7 +2334,7 @@ export default function CalibrationPanel({
               <p className="calibration-note">
                 {!view.online
                   ? "连接已断开"
-                  : "完成后回原位并恢复起始参数，结果与曲线会保留。"}
+                  : "完成后可查看同路径复测结果与各轴参数。"}
               </p>
               <button
                 onClick={() => {
@@ -2088,12 +2391,15 @@ export default function CalibrationPanel({
                       <ReportDetails
                         key={`${local}:${report.id}`}
                         report={report}
-                        local={local}
+                        source={
+                          local
+                            ? "import"
+                            : currentReport
+                              ? "session"
+                              : "history"
+                        }
                         applied={recommendedApplied}
-                        restored={sameServoTuning(
-                          s.servo_tuning,
-                          report.baseline,
-                        )}
+                        atBaseline={atBaseline}
                         onCurves={() => openReport(report, local, "curves")}
                       />
                     ) : (
@@ -2222,30 +2528,33 @@ export default function CalibrationPanel({
           )}
           {(page === "result" || page === "curves") &&
             report?.recommended &&
-            !local &&
-            reportId === status?.report?.id && (
+            currentReport && (
               <>
-                <button
-                  disabled={!!restoreReason}
-                  title={restoreReason || "恢复本次校准起始参数"}
-                  aria-busy={pending?.kind === "restore"}
-                  onClick={() => send("restore")}
-                >
-                  {pending?.kind === "restore" ? "等待确认…" : "恢复起始"}
-                </button>
-                <button
-                  className="primary"
-                  disabled={!!applyReason}
-                  title={applyReason || "应用推荐参数"}
-                  aria-busy={pending?.kind === "apply"}
-                  onClick={() => send("apply")}
-                >
-                  {pending?.kind === "apply"
-                    ? "等待确认…"
-                    : recommendedApplied
-                      ? "已应用"
-                      : "应用推荐"}
-                </button>
+                {!atBaseline && (
+                  <button
+                    disabled={!!restoreReason}
+                    title={restoreReason || "恢复本次起始参数"}
+                    aria-busy={pending?.kind === "restore"}
+                    onClick={() => void send("restore")}
+                  >
+                    {pending?.kind === "restore" ? "等待确认…" : "恢复起始"}
+                  </button>
+                )}
+                {!recommendedApplied && (
+                  <button
+                    className="primary"
+                    disabled={!!applyReason}
+                    title={applyReason || undefined}
+                    aria-busy={pending?.kind === "apply"}
+                    onClick={() => void send("apply")}
+                  >
+                    {pending?.kind === "apply"
+                      ? "等待确认…"
+                      : report.settings.auto_optimize
+                        ? "重新采用推荐"
+                        : "应用推荐"}
+                  </button>
+                )}
               </>
             )}
           <button onClick={onClose}>关闭</button>

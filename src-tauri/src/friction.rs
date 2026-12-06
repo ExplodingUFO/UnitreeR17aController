@@ -35,6 +35,27 @@ pub struct Identification {
     /// Actual compensation budget supplied by the caller, in Nm.
     #[serde(default)]
     pub max_friction: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_residual: Option<HoldResidual>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation: Option<Validation>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct HoldResidual {
+    pub samples: u64,
+    pub mean: f64,
+    pub rms: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Validation {
+    pub training_samples: usize,
+    pub held_out_samples: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basic_rmse: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_rmse: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -113,18 +134,130 @@ pub fn identify(
     velocity_scale: f64,
     max_friction: f64,
 ) -> Identification {
-    let valid: Vec<_> = samples
-        .iter()
-        .copied()
-        .filter(|s| {
-            s.velocity.is_finite()
-                && s.velocity != 0.0
-                && s.acceleration.is_finite()
-                && s.effort.is_finite()
-                && s.weight.is_finite()
-                && s.weight > 0.0
+    identify_inner(axis, samples, velocity_scale, max_friction, None)
+}
+
+/// Expand the empirical model only when a separate trip predicts better.
+/// The held-out observations never select the decay scale or fit coefficients.
+pub fn identify_with_holdout(
+    axis: usize,
+    training: &[Sample],
+    held_out: &[Sample],
+    velocity_scale: f64,
+    max_friction: f64,
+) -> Identification {
+    identify_inner(axis, training, velocity_scale, max_friction, Some(held_out))
+}
+
+#[derive(Default)]
+pub struct PhaseSamples {
+    pub steady: Vec<Sample>,
+    transient: Vec<Sample>,
+}
+
+impl PhaseSamples {
+    pub fn push(&mut self, mut sample: Sample, steady: Option<bool>) {
+        match steady {
+            Some(true) => {
+                sample.acceleration = 0.0;
+                self.steady.push(sample);
+            }
+            Some(false) => self.transient.push(sample),
+            None => {}
+        }
+    }
+}
+
+/// Identify friction from cruise and assess inertia on the changing-speed
+/// residual with the fitted friction coefficients held fixed.
+pub fn identify_trials(
+    axis: usize,
+    training: &PhaseSamples,
+    held_out: &PhaseSamples,
+    velocity_scale: f64,
+    max_friction: f64,
+) -> Identification {
+    let mut result = identify_with_holdout(
+        axis,
+        &training.steady,
+        &held_out.steady,
+        velocity_scale,
+        max_friction,
+    );
+    if let Some(inertia) = validated_inertia(
+        &result,
+        &training.transient,
+        &held_out.transient,
+        velocity_scale,
+    ) {
+        result.inertia = inertia;
+    }
+    result
+}
+
+fn validated_inertia(
+    result: &Identification,
+    training: &[Sample],
+    held_out: &[Sample],
+    scale: f64,
+) -> Option<f64> {
+    let (positive, negative) = (result.positive.as_ref()?, result.negative.as_ref()?);
+    let residual = |s: &Sample| {
+        let fit = if s.velocity > 0.0 { positive } else { negative };
+        s.effort - fit.curve.evaluate(s.velocity, scale)
+    };
+    let excited = |rows: &[Sample]| {
+        [true, false].into_iter().all(|speeding_up| {
+            rows.iter()
+                .filter(|s| {
+                    s.acceleration != 0.0
+                        && (s.acceleration.signum() == s.velocity.signum()) == speeding_up
+                })
+                .count()
+                >= 2
         })
-        .collect();
+    };
+    if !excited(training) || !excited(held_out) {
+        return None;
+    }
+    let (cross, square) = training.iter().fold((0.0, 0.0), |(cross, square), s| {
+        (
+            cross + s.weight * s.acceleration * residual(s),
+            square + s.weight * s.acceleration.powi(2),
+        )
+    });
+    let inertia = cross / square;
+    if !inertia.is_finite() || inertia <= 0.0 {
+        return None;
+    }
+    let loss = |inertia: f64| {
+        held_out
+            .iter()
+            .map(|s| s.weight * (residual(s) - inertia * s.acceleration).powi(2))
+            .sum::<f64>()
+    };
+    let (baseline, adjusted) = (loss(0.0), loss(inertia));
+    (baseline.is_finite() && baseline - adjusted > baseline * f64::EPSILON.sqrt())
+        .then_some(inertia)
+}
+
+pub(crate) fn valid_sample(s: &Sample) -> bool {
+    s.velocity.is_finite()
+        && s.velocity != 0.0
+        && s.acceleration.is_finite()
+        && s.effort.is_finite()
+        && s.weight.is_finite()
+        && s.weight > 0.0
+}
+
+fn identify_inner(
+    axis: usize,
+    samples: &[Sample],
+    velocity_scale: f64,
+    max_friction: f64,
+    held_out: Option<&[Sample]>,
+) -> Identification {
+    let valid: Vec<_> = samples.iter().copied().filter(valid_sample).collect();
     let mut result = Identification {
         axis,
         source: "feedback_effort_residual".into(),
@@ -132,6 +265,13 @@ pub fn identify(
         positive: None,
         negative: None,
         inertia: 0.0,
+        hold_residual: None,
+        validation: held_out.map(|samples| Validation {
+            training_samples: valid.len(),
+            held_out_samples: samples.iter().filter(|s| valid_sample(s)).count(),
+            basic_rmse: None,
+            selected_rmse: None,
+        }),
         max_friction: if max_friction.is_finite() && max_friction >= 0.0 {
             max_friction
         } else {
@@ -150,22 +290,20 @@ pub fn identify(
     // All-zero residuals need a unit for normalization, not an invented signal.
     let effort_unit = if effort_peak > 0.0 { effort_peak } else { 1.0 };
     let weight_unit = peak(|s| s.weight);
-    let rows = valid
-        .into_iter()
-        .map(|sample| Row {
-            direction: usize::from(sample.velocity < 0.0),
-            weight: sample.weight / weight_unit,
-            smooth: (sample.velocity / velocity_scale).tanh(),
-            velocity: sample.velocity / velocity_unit,
-            acceleration: if acceleration_unit > 0.0 {
-                sample.acceleration / acceleration_unit
-            } else {
-                0.0
-            },
-            effort: sample.effort / effort_unit,
-            sample,
-        })
-        .collect();
+    let row = |sample: Sample| Row {
+        direction: usize::from(sample.velocity < 0.0),
+        weight: sample.weight / weight_unit,
+        smooth: (sample.velocity / velocity_scale).tanh(),
+        velocity: sample.velocity / velocity_unit,
+        acceleration: if acceleration_unit > 0.0 {
+            sample.acceleration / acceleration_unit
+        } else {
+            0.0
+        },
+        effort: sample.effort / effort_unit,
+        sample,
+    };
+    let rows = valid.into_iter().map(row).collect();
     let mut data = Data {
         rows,
         effective_count: 0.0,
@@ -218,6 +356,40 @@ pub fn identify(
         return result;
     }
     data.effective_count = effective_count(data.rows.iter().map(|r| r.weight));
+    let validation_rows: Vec<_> = held_out
+        .unwrap_or_default()
+        .iter()
+        .copied()
+        .filter(valid_sample)
+        .map(row)
+        .collect();
+    let validate = |fit: &Fit| -> Option<f64> {
+        // Compare both models over the same held-out motion, in every trained direction.
+        for (direction, shape) in shapes.iter().enumerate() {
+            let count = validation_rows
+                .iter()
+                .filter(|r| r.direction == direction)
+                .count();
+            if (shape.is_some() && count < 2) || (shape.is_none() && count > 0) {
+                return None;
+            }
+        }
+        let total: f64 = validation_rows.iter().map(|r| r.weight).sum();
+        let rmse = ((validation_rows
+            .iter()
+            .map(|r| r.weight * (fit.prediction(r) - r.effort).powi(2))
+            .sum::<f64>()
+            / total)
+            .sqrt())
+            * effort_unit;
+        rmse.is_finite().then_some(rmse)
+    };
+    let improved = |before: &Fit, after: &Fit| -> bool {
+        match (validate(before), validate(after)) {
+            (Some(a), Some(b)) => a - b > effort_unit * f64::EPSILON.sqrt(),
+            _ => false,
+        }
+    };
 
     let mut best: Option<Fit> = None;
     for inertia in [false, true] {
@@ -227,6 +399,28 @@ pub fn identify(
         let Some(mut fit) = fit_model(&data, Model { shapes, inertia }) else {
             continue;
         };
+        if let Some(validation) = &mut result.validation {
+            if !inertia {
+                validation.training_samples = data.rows.len();
+                validation.basic_rmse = validate(&fit);
+            } else if best.as_ref().is_none_or(|current| {
+                // Compare inertia after allowing the same friction shapes.
+                fit_model(
+                    &data,
+                    Model {
+                        shapes: current.model.shapes,
+                        inertia: true,
+                    },
+                )
+                .is_none_or(|candidate| !improved(current, &candidate))
+            }) {
+                continue;
+            }
+            if validation.basic_rmse.is_none() {
+                best = Some(fit);
+                break;
+            }
+        }
         // Coordinate search of the two decay scales keeps their common
         // acceleration term coupled, rather than fitting directions in isolation.
         for _ in 0..3 {
@@ -296,11 +490,38 @@ pub fn identify(
                 break;
             }
         }
-        if best.as_ref().is_none_or(|b| fit.score < b.score) {
+        if result.validation.is_some()
+            && let Some(mut validated) = fit_model(&data, Model { shapes, inertia })
+        {
+            // Each directional shape needs to improve a nested model on the
+            // same trip. The decay scales came from the training search above.
+            for (direction, shape) in fit.model.shapes.into_iter().enumerate() {
+                if matches!(shape, Some(Shape::Stribeck(_))) {
+                    let mut model = validated.model;
+                    model.shapes[direction] = shape;
+                    if let Some(candidate) = fit_model(&data, model)
+                        && improved(&validated, &candidate)
+                    {
+                        validated = candidate;
+                    }
+                }
+            }
+            fit = validated;
+        }
+        if best.as_ref().is_none_or(|b| {
+            if result.validation.is_some() {
+                improved(b, &fit)
+            } else {
+                fit.score < b.score
+            }
+        }) {
             best = Some(fit);
         }
     }
     if let Some(fit) = best {
+        if let Some(validation) = &mut result.validation {
+            validation.selected_rmse = validate(&fit);
+        }
         let inertia = fit.inertia_column.map_or(0.0, |i| {
             unscale(fit.coefficients[i], effort_unit, acceleration_unit)
         });
@@ -798,6 +1019,72 @@ mod tests {
             actual.is_finite() && (actual - expected).abs() <= tolerance,
             "expected {expected}, got {actual}, tolerance {tolerance}"
         );
+    }
+
+    #[test]
+    fn independent_trip_selects_only_predictive_friction_terms() {
+        let training = synthetic(curves(), 0.08, 0.0008);
+        let separate_trip: Vec<_> = synthetic(curves(), 0.08, 0.001)
+            .into_iter()
+            .map(|mut sample| {
+                sample.velocity *= 1.03;
+                sample.acceleration *= 0.8;
+                let curve = curves()[usize::from(sample.velocity < 0.0)];
+                sample.effort = curve.evaluate(sample.velocity, SCALE) + 0.08 * sample.acceleration;
+                sample
+            })
+            .collect();
+        let fit = identify_with_holdout(1, &training, &separate_trip, SCALE, 0.3);
+        let validation = fit.validation.unwrap();
+        assert_eq!(validation.training_samples, training.len());
+        assert_eq!(validation.held_out_samples, separate_trip.len());
+        assert!(validation.selected_rmse.unwrap() < 0.001);
+        assert!(validation.basic_rmse.unwrap() > 0.02);
+        close(fit.inertia, 0.08, 0.001);
+        assert!(fit.positive.unwrap().curve.static_friction > curves()[0].coulomb);
+
+        let basic = training
+            .iter()
+            .map(|sample| Sample {
+                effort: 0.2 * (sample.velocity / SCALE).tanh() + 0.2 * sample.velocity,
+                ..*sample
+            })
+            .collect::<Vec<_>>();
+        let noisy_training = synthetic(curves(), 0.08, 0.001);
+        let no_trip = identify_with_holdout(1, &noisy_training, &[], SCALE, 0.3);
+        let baseline = no_trip.positive.as_ref().unwrap().curve;
+        assert_eq!(baseline.coulomb, baseline.static_friction);
+        assert_eq!(no_trip.inertia, 0.0);
+        assert!(no_trip.validation.unwrap().selected_rmse.is_none());
+        let contradictory_trip = identify_with_holdout(1, &noisy_training, &basic, SCALE, 0.3);
+        let validation = contradictory_trip.validation.unwrap();
+        assert_eq!(validation.basic_rmse, validation.selected_rmse);
+        assert_eq!(contradictory_trip.inertia, 0.0);
+    }
+
+    #[test]
+    fn inertia_requires_independent_speeding_up_and_braking_evidence() {
+        let mut training = PhaseSamples::default();
+        let mut held_out = PhaseSamples::default();
+        for sample in synthetic(curves(), 0.08, 0.0) {
+            let steady = sample.acceleration == 0.0;
+            training.push(sample, Some(steady));
+            if steady || sample.acceleration.signum() == sample.velocity.signum() {
+                held_out.push(sample, Some(steady));
+            }
+        }
+        let unverified = identify_trials(1, &training, &held_out, SCALE, 0.3);
+        assert_eq!(unverified.inertia, 0.0);
+        for sample in synthetic(curves(), 0.08, 0.0) {
+            if sample.acceleration.signum() != sample.velocity.signum()
+                && sample.acceleration != 0.0
+            {
+                held_out.push(sample, Some(false));
+            }
+        }
+        let verified = identify_trials(1, &training, &held_out, SCALE, 0.3);
+        close(verified.inertia, 0.08, 0.001);
+        assert!(verified.validation.unwrap().selected_rmse.unwrap() < 0.001);
     }
 
     #[test]

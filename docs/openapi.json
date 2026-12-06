@@ -579,8 +579,17 @@
                     "generation": 5,
                     "kind": "move_tcp",
                     "tcp": {
-                      "translation": [0.13, -0.1, 0.2],
-                      "rotation": [0, 0, 0, 1]
+                      "translation": [
+                        0.13,
+                        -0.1,
+                        0.2
+                      ],
+                      "rotation": [
+                        0,
+                        0,
+                        0,
+                        1
+                      ]
                     },
                     "duration_s": 1.2
                   }
@@ -948,6 +957,36 @@
                     "trajectory_id": "44444444-4444-4444-8444-444444444444",
                     "speed_scale": 1.5,
                     "smoothing_s": 0.12
+                  }
+                },
+                "configure_tool": {
+                  "value": {
+                    "request_id": "req-configure-tool-001",
+                    "client_id": "example-service",
+                    "lease_id": "11111111-1111-4111-8111-111111111111",
+                    "generation": 3,
+                    "kind": "configure_tool",
+                    "tcp": {
+                      "translation": [
+                        0.0,
+                        0.0,
+                        0.0
+                      ],
+                      "rotation": [
+                        0.0,
+                        0.0,
+                        0.0,
+                        1.0
+                      ]
+                    },
+                    "tool_payload": {
+                      "mass_kg": 0.4,
+                      "center_of_mass_m": [
+                        0.0,
+                        0.0,
+                        0.08
+                      ]
+                    }
                   }
                 }
               }
@@ -3266,6 +3305,39 @@
           }
         }
       }
+    },
+    "/v1/traces/{id}/analysis": {
+      "get": {
+        "summary": "从已保存的采样比较规划、实际下发和反馈",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "按关节分开的主机时序和位置误差",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TraceMotionComparison"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "采样尚不可读或时间轴无效"
+          },
+          "404": {
+            "description": "采样不存在"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4492,6 +4564,9 @@
             "$ref": "#/components/schemas/ConfigureTcpCommand"
           },
           {
+            "$ref": "#/components/schemas/ConfigureToolCommand"
+          },
+          {
             "$ref": "#/components/schemas/ConfigureServoCommand"
           },
           {
@@ -4556,7 +4631,8 @@
             "teach_start": "#/components/schemas/TeachStartCommand",
             "teach_mode": "#/components/schemas/TeachModeCommand",
             "teach_finish": "#/components/schemas/TeachFinishCommand",
-            "teach_replay": "#/components/schemas/TeachReplayCommand"
+            "teach_replay": "#/components/schemas/TeachReplayCommand",
+            "configure_tool": "#/components/schemas/ConfigureToolCommand"
           }
         },
         "description": "全部操作参数与公共字段位于同一层。范围表示有效业务输入；HTTP 202 后仍可能异步 rejected。未知 JSON 字段当前会被忽略。 teach_replay 先在后台读取和准备，仅提交轨迹 ID 与选项；准备错误可在 202 前返回，内部程序不是公开命令。 teach_mode持续切换拖动/保持；teach_start仅开始独立录制，不改变当前动作或generation；teach_finish在拖动时恢复保持后保存，其他情况下只保存，原软件动作继续。",
@@ -5173,18 +5249,26 @@
             "else": {
               "if": {
                 "properties": {
-                  "mode": { "const": "move_tcp" }
+                  "mode": {
+                    "const": "move_tcp"
+                  }
                 }
               },
               "then": {
                 "properties": {
-                  "axis": { "type": "null" },
-                  "space": { "const": "cartesian" }
+                  "axis": {
+                    "type": "null"
+                  },
+                  "space": {
+                    "const": "cartesian"
+                  }
                 }
               },
               "else": {
                 "properties": {
-                  "axis": { "type": "integer" }
+                  "axis": {
+                    "type": "integer"
+                  }
                 }
               }
             }
@@ -5511,6 +5595,18 @@
               }
             ],
             "description": "最近完整内存录制摘要，尚无记录时为 null；完整点经详情接口读取，SQLite 提交前也可用。"
+          },
+          "tool_payload": {
+            "$ref": "#/components/schemas/ToolPayload"
+          },
+          "jog_singularity_scale": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "笛卡尔连续点动因接近奇异方向减速时报告。"
+          },
+          "replay_terminal": {
+            "$ref": "#/components/schemas/ReplayTerminal"
           }
         },
         "required": [
@@ -7320,6 +7416,11 @@
             "maximum": 18446744073709551615,
             "description": "该源周期配置版本；旧文件缺省按 0 读取。",
             "default": 0
+          },
+          "at_ns": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "相对采样开始的主机时钟，纳秒。旧记录可省略。"
           }
         },
         "required": [
@@ -7503,6 +7604,59 @@
             ],
             "default": null,
             "description": "发送时使用的前馈与限幅诊断；直接写入或非伺服批次可为 null。旧文件缺省按 null 读取。速度编码误差优先比较 tuning.dq_feedforward，缺省/null 时回退 dq_ref；仍只计 seq!=0 且逐轴 mode=1。"
+          },
+          "at_ns": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "相对采样开始的主机时钟，纳秒。旧记录可省略。"
+          },
+          "completed_after_ns": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reference": {
+            "type": "object",
+            "properties": {
+              "generation": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "epoch": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "tuning_revision": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "published_age_ns": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "fallback_hold": {
+                "type": "boolean",
+                "description": "串口写入的是保持参考。"
+              },
+              "segment": {
+                "type": "string",
+                "enum": [
+                  "teaching_playback",
+                  "calibration_original",
+                  "calibration_held",
+                  "calibration_resuming"
+                ]
+              }
+            },
+            "required": [
+              "generation",
+              "epoch",
+              "tuning_revision",
+              "published_age_ns",
+              "fallback_hold"
+            ]
           }
         },
         "required": [
@@ -7582,6 +7736,15 @@
           },
           "timeout": {
             "type": "boolean"
+          },
+          "at_ns": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "相对采样开始的主机时钟，纳秒。旧记录可省略。"
+          },
+          "causal_transmit_completed_at_ns": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "required": [
@@ -8220,6 +8383,11 @@
       "CalibrationSettings": {
         "type": "object",
         "properties": {
+          "auto_optimize": {
+            "type": "boolean",
+            "default": false,
+            "description": "桌面传 true。按各轴速度波动比较候选，通过独立复测后在当前连接应用。false 沿用手动应用。"
+          },
           "axis": {
             "type": [
               "integer",
@@ -8362,11 +8530,19 @@
             "max_friction": 0
           }
         ],
-        "description": "可省略字段。默认七轴±8°、双向三档1/2/4°/s，逐轴辨识并实测有效拟合候选。cartesian 提供已预览的末端程序，桌面先预览再确认。Kp、Kd、速度前馈权重保持开始时的值。"
+        "description": "可省略字段。默认七轴±8°、双向三档1/2/4°/s，逐轴辨识并实测有效拟合候选。cartesian 提供已预览的末端程序，桌面先预览再确认。"
       },
       "CalibrationMetrics": {
         "type": "object",
         "properties": {
+          "tracking_repeatability": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "完整采样窗口内，相邻有效位置样本的跟随误差变化 RMS，单位 rad。用于估计同一轮测量的自然差异。旧报告可省略。"
+          },
           "windows": {
             "type": "integer",
             "minimum": 0
@@ -8386,6 +8562,138 @@
           "valid_ms": {
             "type": "integer",
             "minimum": 0
+          },
+          "smoothness": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "ripple_rms": {
+                "type": "number",
+                "minimum": 0
+              },
+              "windows": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "bands": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "reference_velocity": {
+                      "type": "number"
+                    },
+                    "measured_velocity": {
+                      "type": "number"
+                    },
+                    "ripple_rms": {
+                      "type": "number"
+                    },
+                    "windows": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  },
+                  "required": [
+                    "reference_velocity",
+                    "measured_velocity",
+                    "ripple_rms",
+                    "windows"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "ripple_rms",
+              "windows"
+            ],
+            "description": "同方向近速的连续位置窗口之间，速度跟随误差变化的 RMS，单位 rad/s。windows 计窗口对，bands 分方向和速度档记录。无有效相邻窗口和旧报告可省略。"
+          },
+          "motion": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "type": "string"
+              },
+              "samples": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "start": {
+                "type": "object",
+                "properties": {
+                  "samples": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "mean_ms": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "max_ms": {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "samples",
+                  "mean_ms",
+                  "max_ms"
+                ]
+              },
+              "reversal": {
+                "type": "object",
+                "properties": {
+                  "samples": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "mean_ms": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "max_ms": {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "samples",
+                  "mean_ms",
+                  "max_ms"
+                ]
+              },
+              "pursuit_peak": {
+                "type": "number",
+                "minimum": 0
+              },
+              "peak_effort": {
+                "type": "number",
+                "minimum": 0
+              },
+              "hold": {
+                "type": "object",
+                "properties": {
+                  "samples": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "position_bias": {
+                    "type": "number"
+                  },
+                  "effort_mean": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "samples",
+                  "position_bias",
+                  "effort_mean"
+                ]
+              }
+            }
           }
         },
         "required": [
@@ -8414,9 +8722,14 @@
               "baseline_check",
               "validation",
               "cartesian_before",
-              "cartesian_after"
+              "cartesian_after",
+              "candidate_stribeck",
+              "candidate_no_friction",
+              "candidate_lower_kd",
+              "candidate_lower_velocity_ff",
+              "candidate_zero_velocity_ff"
             ],
-            "description": "当前使用 baseline/candidate/after/cartesian_before/cartesian_after；baseline_check/validation 保留用于历史报告。后台 identifying 是状态阶段，不是运动试验 phase。"
+            "description": "自动模式用 candidate_* 记录每轴对照的方法，baseline_check 表示对原配置的独立复测，after 表示对选中配置的独立复测。identifying 属于进度阶段。"
           },
           "config": {
             "$ref": "#/components/schemas/ServoTuning"
@@ -8641,7 +8954,7 @@
             ],
             "minimum": 0,
             "maximum": 1,
-            "description": "合并参数复测的综合相对误差降低比例；速度权重0.6、位置0.4，不是各单项的改善率。"
+            "description": "自动模式为入选轴中最小的已确认速度波动改善比例。原有手动应用模式为复测的综合误差降低比例，速度权重 0.6，位置权重 0.4。"
           },
           "message": {
             "type": "string"
@@ -8689,6 +9002,9 @@
             "minimum": 0,
             "default": 0,
             "description": "全程曲线采集次数。旧报告可缺省，按0读取。大于sample_count时发生按组抽样，保留各组起止点及真实时间戳。"
+          },
+          "tool_payload": {
+            "$ref": "#/components/schemas/ToolPayload"
           }
         },
         "required": [
@@ -9448,7 +9764,7 @@
             "captured_samples": 12000
           }
         ],
-        "description": "报告含参数前后值、逐轴双向辨识和合并参数复测统计。每个所选轴的有效拟合候选均实测比较，Kp、Kd、速度前馈权重保持开始时的值。只有合并参数的末端或关节复测改善后生成推荐，需显式应用；正常完成或取消恢复开始前配置。不可辨识轴保持起始配置并保留部分结果。完成状态发布前即可读取当前完整结果；SQLite 编码与写入异步进行。"
+        "description": "报告含参数前后值、逐轴双向辨识和合并参数复测统计。候选均按实测比较。auto_optimize 为 true 时，合并配置通过复测后在当前连接直接生效。旧模式仍需显式应用。取消或无改善时恢复起始配置。不可辨识轴保持起始配置并保留部分结果。完成状态发布前即可读取当前完整结果；SQLite 编码与写入异步进行。"
       },
       "CalibrationStatus": {
         "type": "object",
@@ -9578,7 +9894,7 @@
             ]
           }
         ],
-        "description": "连接、使能、控制权和空闲要求沿用运动接口。桌面先只读预览、确认后通过 settings.cartesian 原样提交程序；先末端基线，再逐轴双向多速度采样，后台 identifying 后对所有有效拟合候选实测，合并优选结果并按同末端路线复测；无 cartesian 时用关节复测。Kp、Kd 与速度前馈权重固定，不进行 PID 自动整定。正常完成回原位并恢复开始前设置，取消按原停止流程减速并恢复。推荐需显式应用，数据不足的轴保留起始配置。",
+        "description": "连接、使能、控制权和空闲要求沿用运动接口。桌面先只读预览、确认后通过 settings.cartesian 原样提交程序；自动模式先从 J2 逐轴双向多速度采样，再测末端基线；旧模式仍先测末端。后台 identifying 后试验有效候选，合并优选结果并按同末端路线复测；无 cartesian 时用关节复测。自动优化经独立复测改善后应用。取消按原停止流程减速并恢复。省略 auto_optimize 时仍需显式应用推荐。",
         "examples": [
           {
             "request_id": "req-calibration-001",
@@ -9686,7 +10002,7 @@
             ]
           }
         ],
-        "description": "应用当前连接最近完成且有推荐的报告。手工修改过伺服配置或已应用的结果不会重复覆盖；无额外TCP/测试姿态检查。沿用普通伺服配置的连接、控制权和空闲要求，generation与配置版本递增；HTTP queued仍需从状态确认。 推荐包含逐轴双向 Stribeck 曲线及其开关，Kd 与速度前馈权重保持开始时的值。",
+        "description": "应用当前连接最近完成且有推荐的报告。手工修改过伺服配置或已应用的结果不会重复覆盖；无额外TCP/测试姿态检查。沿用普通伺服配置的连接、控制权和空闲要求，generation与配置版本递增；HTTP queued仍需从状态确认。 推荐配置包含每轴实际选中的前馈、阻尼及摩擦模型。",
         "examples": [
           {
             "request_id": "req-calibration-use-001",
@@ -10965,6 +11281,48 @@
             "type": "number",
             "description": "本次实际使用的逐轴补偿预算，Nm；为自动残差峰值或使用者指定的数值。",
             "minimum": 0
+          },
+          "hold_residual": {
+            "type": "object",
+            "properties": {
+              "samples": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "mean": {
+                "type": "number"
+              },
+              "rms": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "samples",
+              "mean",
+              "rms"
+            ]
+          },
+          "validation": {
+            "type": "object",
+            "properties": {
+              "training_samples": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "held_out_samples": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "basic_rmse": {
+                "type": "number",
+                "minimum": 0
+              },
+              "selected_rmse": {
+                "type": "number",
+                "minimum": 0
+              }
+            }
           }
         },
         "required": [
@@ -11410,6 +11768,79 @@
               "$ref": "#/components/schemas/TeachingPreviewPoint"
             },
             "description": "包含接近与完整录制路径。"
+          },
+          "recorded_duration_ms": {
+            "type": "number",
+            "minimum": 0
+          },
+          "recorded_time_map": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "recorded_end_ms": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "playback_end_ms": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "start_speed": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "end_speed": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "recorded_end_ms",
+                "playback_end_ms",
+                "start_speed",
+                "end_speed"
+              ]
+            }
+          },
+          "retiming": {
+            "type": "string",
+            "enum": [
+              "requested",
+              "local",
+              "global"
+            ]
+          },
+          "limiting_interval": {
+            "type": "object",
+            "properties": {
+              "axis": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 7
+              },
+              "kind": {
+                "enum": [
+                  "velocity",
+                  "acceleration",
+                  "jerk"
+                ]
+              },
+              "recorded_start_ms": {
+                "type": "number",
+                "minimum": 0
+              },
+              "recorded_end_ms": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "axis",
+              "kind",
+              "recorded_start_ms",
+              "recorded_end_ms"
+            ]
           }
         },
         "required": [
@@ -11630,6 +12061,35 @@
               "null"
             ],
             "description": "录制时与id相同；重放时为关联的已保存轨迹ID。"
+          },
+          "approach_origin": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 7,
+            "maxItems": 7
+          },
+          "wire": {
+            "type": "object",
+            "properties": {
+              "elapsed_ms": {
+                "type": "number",
+                "minimum": 0
+              },
+              "q": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 7,
+                "maxItems": 7
+              }
+            },
+            "required": [
+              "elapsed_ms",
+              "q"
+            ]
           }
         },
         "required": [
@@ -11895,6 +12355,232 @@
             "speed_scale": 1.5,
             "smoothing_s": 0.12
           }
+        ]
+      },
+      "ToolPayload": {
+        "type": "object",
+        "properties": {
+          "mass_kg": {
+            "type": "number",
+            "minimum": 0,
+            "description": "工具质量，单位 kg。0 使用空载模型。"
+          },
+          "center_of_mass_m": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "number"
+            },
+            "description": "相对 Link7 的质心，单位 m。"
+          }
+        },
+        "required": [
+          "mass_kg",
+          "center_of_mass_m"
+        ]
+      },
+      "ConfigureToolCommand": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CommandEnvelope"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "configure_tool"
+              },
+              "tcp": {
+                "$ref": "#/components/schemas/TcpPose"
+              },
+              "tool_payload": {
+                "$ref": "#/components/schemas/ToolPayload"
+              }
+            },
+            "required": [
+              "kind",
+              "tcp",
+              "tool_payload"
+            ]
+          }
+        ],
+        "description": "同时配置 Link7 → TCP 和工具负载。已使能时，负载对应的重力力矩平滑切换。",
+        "examples": [
+          {
+            "request_id": "req-configure-tool-001",
+            "client_id": "example-service",
+            "lease_id": "11111111-1111-4111-8111-111111111111",
+            "generation": 3,
+            "kind": "configure_tool",
+            "tcp": {
+              "translation": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "rotation": [
+                0.0,
+                0.0,
+                0.0,
+                1.0
+              ]
+            },
+            "tool_payload": {
+              "mass_kg": 0.4,
+              "center_of_mass_m": [
+                0.0,
+                0.0,
+                0.08
+              ]
+            }
+          }
+        ]
+      },
+      "TracePositionComparison": {
+        "type": "object",
+        "properties": {
+          "pairs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "elapsed_us": {
+            "type": "object",
+            "properties": {
+              "p50": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "p95": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "max": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "p50",
+              "p95",
+              "max"
+            ]
+          },
+          "position_rms_rad": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "position_peak_abs_rad": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "pairs",
+          "elapsed_us",
+          "position_rms_rad",
+          "position_peak_abs_rad"
+        ]
+      },
+      "TraceMotionComparison": {
+        "type": "object",
+        "properties": {
+          "time_source": {
+            "const": "host_write_and_read"
+          },
+          "by_joint": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "joint": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 6
+                },
+                "plan_to_wire": {
+                  "$ref": "#/components/schemas/TracePositionComparison"
+                },
+                "wire_to_feedback": {
+                  "$ref": "#/components/schemas/TracePositionComparison"
+                }
+              },
+              "required": [
+                "joint",
+                "plan_to_wire",
+                "wire_to_feedback"
+              ]
+            },
+            "minItems": 7,
+            "maxItems": 7
+          }
+        },
+        "required": [
+          "time_source",
+          "by_joint"
+        ]
+      },
+      "ReplayTerminal": {
+        "type": "object",
+        "description": "最近一次完成回放的末批实际下发和完成时各轴反馈。时间以回放（含接近）开始为零，单位 ms。新回放或设备断开后清除。",
+        "properties": {
+          "request_id": {
+            "$ref": "#/components/schemas/TeachingStatus/properties/request_id"
+          },
+          "elapsed_ms": {
+            "$ref": "#/components/schemas/TeachingStatus/properties/elapsed_ms"
+          },
+          "approach_duration_ms": {
+            "$ref": "#/components/schemas/TeachingStatus/properties/approach_duration_ms"
+          },
+          "approach_origin": {
+            "$ref": "#/components/schemas/TeachingStatus/properties/approach_origin"
+          },
+          "wire": {
+            "$ref": "#/components/schemas/TeachingStatus/properties/wire"
+          },
+          "trajectory_id": {
+            "type": "string"
+          },
+          "feedback": {
+            "type": "object",
+            "properties": {
+              "elapsed_ms": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/TeachingStatus/properties/elapsed_ms"
+                },
+                "minItems": 7,
+                "maxItems": 7
+              },
+              "q": {
+                "$ref": "#/components/schemas/TeachingStatus/properties/approach_origin"
+              }
+            },
+            "required": [
+              "elapsed_ms",
+              "q"
+            ]
+          }
+        },
+        "required": [
+          "request_id",
+          "trajectory_id",
+          "elapsed_ms",
+          "approach_duration_ms",
+          "approach_origin",
+          "feedback"
         ]
       }
     },

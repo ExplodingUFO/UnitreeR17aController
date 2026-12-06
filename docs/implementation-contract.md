@@ -132,6 +132,7 @@
 | `disable`          | `allow_release?:boolean`                                       | 请求被接受且 `enabled:false`；若已有故障，`phase` 仍可为 `fault`                            |
 | `clear_fault`      | 无                                                             | 该请求 `completed/cleared`，`error:null`、`enabled:false`                                   |
 | `configure_tcp`    | `tcp:Pose`                                                     | 请求被接受，`tcp_configured:true`，`tcp_transform` 与归一化后的输入一致                     |
+| `configure_tool` | `tcp:Pose,tool_payload:{mass_kg,center_of_mass_m}` | 一次应用 TCP 与负载。质量 kg，质心相对 Link7，单位 m。 |
 | `configure_servo`  | `config:ServoTuning`（完整七轴配置）                           | `accepted/configure_servo`，快照配置及版本更新；不产生独立 completed                        |
 | `configure_motion` | `config:MotionTuning`                                          | `accepted/configure_motion`，快照运动设置与 generation 更新                                 |
 | `calibrate_start`  | `settings:CalibrationSettings`                                 | 接受后跟踪 `calibration`；结束返回 completed、cancelled 或 failed，code 为 calibration_done |
@@ -524,15 +525,21 @@ clamped = (requested != raw) or (tau_ff != G + requested)
 
 启动时原样提交预览返回的 `program`。省略关节速度设置会沿用预览的速度组。如果另给 `settings.speeds`，或使用旧接口的非默认 `settings.speed`，对应的速度组应与预览一致。更换机械臂、修改 TCP、明显改变起始姿态或更改速度组后，需要重新生成预览，原计划返回 `stale_preview`。
 
-程序顺序：
+程序顺序。桌面自动模式从 J2 开始逐轴采样，再测末端基线。旧请求保持末端基线先行的顺序。
 
 1. 按预览的末端三向路线记录七轴基线。
 2. 以原位为中心逐轴 ±8° 往返，默认使用 1°/s、2°/s、4°/s 三档，采集正、负两个方向的实测速度、位置与反馈扭矩。
 3. 进入 `identifying`，后台依据逐轴反馈扭矩减实际反馈位置处 URDF 模型重力的残差，分别拟合正负方向的 Fc、Fs、B、Vs，同时拟合加速度项 `inertia*a`。
 4. 对每个所选轴产生的有效拟合候选执行实测比较，合并各轴优选结果；数据不足的轴保持起始配置并报告部分辨识结果。
-5. 执行同一条末端路线验证合并参数；纯关节模式使用合并参数逐轴复测。正常结束回到原始关节姿态，恢复开始前的伺服与运动设置。
+5. 执行同一条末端路线验证合并参数，纯关节模式逐轴复测。回到起始姿态后按校准模式决定本次连接的伺服配置。
 
-Kp、Kd 和速度前馈权重在整个校准中保持起始值，不进行 PID 自动整定。候选来自本次辨识，不再搜索固定 Fc=0.1/0.2 Nm、75% 速度前馈或只挑两轴。只有合并参数复测改善后才生成推荐，仍需显式应用；没有改善或某轴不可辨识也正常结束并保留数据。
+桌面发送 `settings.auto_optimize=true`。自动模式逐轴试验，按速度波动比较候选，复测改善时在当前连接采用推荐值。停止、故障或复测没有改善时恢复起始参数。API 省略此字段时仍按位置和速度跟随误差综合评分，仅辨识摩擦、返回推荐，由调用方显式应用。
+
+自动模式按轴比较当前配置与拟合的双向摩擦补偿。该轴已有有效补偿时，也会单独测试关闭该轴补偿。对基线速度波动最大的可测关节，额外比较较低的 Kd、较低速度前馈和零速度前馈，每个候选都从起始配置出发，一次改变一项。Kd 使用驱动已有的关节阻尼字段，因此选中的值也用于该轴的位置保持。Kp 和预览的运动速度保持原值。
+
+试验相位 `candidate_stribeck`、`candidate_no_friction`、`candidate_lower_kd`、`candidate_lower_velocity_ff`、`candidate_zero_velocity_ff` 标识上述方法。指标 `smoothness.ripple_rms` 是相邻同方向、相近速度窗口的速度跟随误差之差的均方根，单位 rad/s。`windows` 计可比较的窗口对，`bands` 保存分方向和速度组的参考速度、实测速度、波动与窗口数。没有有效窗口时可省略 smoothness，旧报告也可省略。
+
+入选轴先以合并配置复测（`after`），再以起始配置复测（`baseline_check`）。按三轮共有的速度档比较正反两向。串口线程记录每次成功写出的批次，按各关节反馈时间匹配指令。波动改善需大于两次基线的差异，同时核对位置和扭矩峰值。可选的 `tracking_repeatability` 是完整采样窗口内相邻位置样本跟随误差变化的 RMS（rad）。已预览末端运动时，用同路径比较七轴的位置跟随、波动和扭矩，包括指令上应保持的关节。自动模式的 `improvement` 是入选轴中最小的已确认波动改善比例。设备故障、停止以及反馈中断沿用现有控制流程。
 
 这里拟合的是 `feedback_effort_residual`，即反馈扭矩与模型重力的经验残差。`inertia*a` 用于分离加速段影响，不作为补偿项下发；这些结果不等同于独立测得的摩擦力矩或真实等效刚度。重力、加速度和拟合均在后台计算，控制线程不等待拟合、日志或 SQLite。
 
@@ -540,6 +547,7 @@ Kp、Kd 和速度前馈权重在整个校准中保持起始值，不进行 PID �
 
 | 字段           | 默认                        | 范围                                                                                                                                |
 | -------------- | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `auto_optimize` | false | 自动比较平稳性并在复测改善后应用。桌面校准设置为 true。 |
 | `axis`         | null，七轴                  | 0..6 指定单轴；末端程序测试七轴                                                                                                     |
 | `excursion`    | 0.2792526803190927（16°）   | 有限正数，rad，目标取一半；末端程序采用 program.joint_excursion                                                                     |
 | `speed`        | 0.03490658503988659（2°/s） | 有限正数，rad/s；用于推导缺省速度档                                                                                                 |
@@ -553,7 +561,7 @@ Kp、Kd 和速度前馈权重在整个校准中保持起始值，不进行 PID �
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `id` / `request_id`       | 报告 / 启动请求 ID                                                                                                                                           |
 | `state`                   | running、stopping、completed、cancelled、failed                                                                                                              |
-| `stage`                   | cartesian_before、baseline、identifying（后台辨识）、candidate、cartesian_after、validation（纯关节复测）、restoring、done；保留 baseline_check 供旧报告读取 |
+| `stage`                   | cartesian_before、baseline、identifying（后台辨识）、candidate、baseline_check（起始配置复测）、validation（入选关节复测）、cartesian_after、restoring、done |
 | `space` / `axis`          | 当前阶段为 joint 或 cartesian；axis 为 J1..J7 或基座 XYZ 的零起始索引                                                                                        |
 | `trial_index/trial_count` | 组进度，候选由实测选择，总数会调整                                                                                                                           |
 | `leg_index/leg_count`     | 当前组片段进度                                                                                                                                               |
@@ -561,9 +569,9 @@ Kp、Kd 和速度前馈权重在整个校准中保持起始值，不进行 PID �
 | `live`                    | 运行中的最近一个曲线点，终态省略                                                                                                                             |
 | `report`                  | 终态摘要，curves 为空，sample_count 与 captured_samples 保留                                                                                                 |
 
-`trials[]` 含 space、phase、axis、config、metrics 与 metrics_by_joint。关节试验的 metrics 为该轴统计；末端试验 axis=null、metrics=null，metrics_by_joint 按 J1..J7 保存七项统计。窗口数 windows、有效时长 valid_ms、速度误差 RMS velocity_rms（rad/s）、位置 RMS/峰值 tracking_rms/tracking_peak（rad），other_peak 为其他轴相对原位偏移。历史试验仍可有 baseline_check/validation 阶段。
+`trials[]` 含 space、phase、axis、config、metrics 与 metrics_by_joint。关节试验的 metrics 为该轴统计；末端试验 axis=null、metrics=null，metrics_by_joint 按 J1..J7 保存七项统计。窗口数 windows、有效时长 valid_ms、速度误差 RMS velocity_rms（rad/s）、位置 RMS/峰值 tracking_rms/tracking_peak（rad），other_peak 为其他轴相对原位偏移。逐轴复测试验的 phase 为 after，对应运行时的 validation。
 
-候选按相对基线的速度误差 0.6、位置误差 0.4 综合比较，没有固定改善百分比门槛。末端程序用末端复测的七轴综合指标给出结论。`choices[]` 保存所选候选索引及单项相对变化；`recommended` 为完整 ServoTuning 或 null，`improvement` 为综合指标变化，不能替代各轴位置和速度对比。
+API 使用原有手动应用模式时，候选按速度误差 0.6、位置误差 0.4 加权比较。该模式在末端程序中用末端复测的七轴综合指标给出结论。`choices[]` 保存所选候选索引及单项相对变化；`recommended` 为完整 ServoTuning 或 null，手动应用模式的 `improvement` 为综合指标变化。
 
 校准因电机故障帧终止时，`report.fault` 保留触发故障的单轴反馈，即使该帧落在两个曲线采样点之间。`axis` 为 J1..J7 的 0..6 索引，`code` 为原始非零故障位（u32），`message` 为中文说明，`t_ms` 为主机收到该帧时距校准开始的毫秒数。帧内的 `driver_temperature`、`winding_temperature` 分别为驱动和绕组温度（°C），`position` 为实测位置（rad），`effort` 为实际反馈扭矩（Nm），`voltage` 为电压（V）。`command` 为收帧时该轴最近成功发送的目标位置（rad），无对应记录时为 null。可选的 `feedforward_effort` 为同一成功批次中该轴的合计前馈扭矩（Nm），无对应批次或旧报告可缺省或为 null。无对应故障帧时省略 `fault`。读取历史报告时，缺省或 null 均表示未记录。
 
@@ -601,7 +609,7 @@ Kp、Kd 和速度前馈权重在整个校准中保持起始值，不进行 PID �
 
 **应用**：用最新 generation 提交 `kind:"calibrate_apply", calibration_id:"..."`。只应用当前连接最近完成且含推荐的报告；手工改过伺服配置或已应用的结果不重复覆盖。沿用普通参数应用的连接、控制权和空闲要求。结果界面列出逐轴正负方向拟合、参数原值/推荐值及同轨迹前后表现，单轴 Stribeck 开关可在伺服参数中显式切换。
 
-正常完成回原位并恢复原参数；停止取消后续动作、按原停止流程减速并恢复参数，不继续回原位。关闭弹窗可重新查看进度，Esc 请求停止。故障不自动重新使能。
+正常完成回原位。自动模式保留通过复测的配置，其他情况恢复起始配置。停止取消后续动作，按原停止流程减速并恢复参数，不继续回原位。关闭弹窗可重新查看进度，Esc 请求停止。故障不自动重新使能。
 
 **保存与读取**：完整结果在发布 completed 前即保留于本机内存，详情、下载和历史可立即读到；SQLite 编码、写入及重试仍在写入线程，不阻塞控制。元数据与曲线同事务保存，保留最近 100 份，重启后读取数据库。内部完整结果不会重复进入 HTTP/WS 状态 JSON。
 
@@ -1228,3 +1236,14 @@ Tauri 仅向主窗口提供三个命令：
 ### trace.rs
 
 定义 `TraceSummary`、带 `source` 标签的 `TraceData`、展开数据的 `TraceSample {at_us,data}` 和 `TraceRecording {trace,samples}`。`Recorder` 管理有界采样窗口和预分配队列；生产者只更新计数并尝试取得队列锁，失败立即丢弃。writer 取出数据后再执行序列化和持久化，不在生产者持锁期间执行 SQL。读取保留来源时间、重复发送序号和数据损失状态，字段见第 9 节及 OpenAPI。
+
+
+## 运动参考分层与工具负载
+
+`configure_tool` 接受位置和旋转格式与 `configure_tcp` 相同的 `tcp`，以及工具质量、质心。快照 `tool_payload` 为当前目标负载。已使能时，控制器平滑混合重力力矩后到达目标配置。零质量使用机械臂自身重力模型。普通 `configure_tcp` 只更新 TCP。换侧时工具负载按新侧恢复为空载，可在工具设置里手动应用本地保存的设置。
+
+笛卡尔连续点动靠近奇异方向触发降速时，快照可带 `jog_singularity_scale`，范围 0..1。回放预览可带 `recorded_time_map`，给出录制时间到实际计划时间的分段换算，端点单位 ms。`retiming` 表示按请求、局部调整或全程缩放，`limiting_interval` 标记最先影响原规划的区间和导数项。回放状态可带执行时的接近起姿 `approach_origin` 和最近成功发送的 `wire`，其中 `elapsed_ms` 从该次回放开始计时。完成后可从 `replay_terminal` 读取确认完成的下发批次和逐轴反馈时间，按 `request_id` 关联。
+
+短时采样导出保留原有 `at_us`，并可附带纳秒精度的 `at_ns`。发送样本的 `completed_after_ns` 从发送取样时刻算起；反馈的 `causal_transmit_completed_at_ns` 指向收帧时已完成的最近批次。 `GET /v1/traces/{id}/analysis` 从磁盘读取并在后台计算规划到下发、下发到反馈的逐轴误差和主机时间分布。无精确时间的旧记录仍能读取，缺配对的统计为空。到达主机的间隔不能直接当成驱动响应延迟。
+
+自动校准的 `metrics.motion` 可含起动/换向延迟、追赶速度和峰值力矩，`metrics.motion.hold` 记录保持位置偏差。辨识可记录 `hold_residual` 和整趟留出数据的模型误差。报表 `tool_payload` 将测量与当时使用的负载关联。实际应用仍由同路径的复测决定。

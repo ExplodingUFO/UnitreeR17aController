@@ -17,11 +17,31 @@ import {
   type Phase,
   type Pose,
   type Side,
+  type ToolPayload,
   type Space,
   type View,
 } from "./api";
 const DEG = 180 / Math.PI;
 const TCP_STORAGE_KEY = "unitree.tcp.v1";
+const payloadKey = (side: Side) => `unitree.payload.v1:${side}`;
+const BARE_TOOL: ToolPayload = { mass_kg: 0, center_of_mass_m: [0, 0, 0] };
+function readSavedPayload(side: Side): ToolPayload | null {
+  try {
+    const payload: ToolPayload | null = JSON.parse(
+      localStorage.getItem(payloadKey(side)) ?? "null",
+    );
+    return payload &&
+      Number.isFinite(payload.mass_kg) &&
+      payload.mass_kg >= 0 &&
+      Array.isArray(payload.center_of_mass_m) &&
+      payload.center_of_mass_m.length === 3 &&
+      payload.center_of_mass_m.every(Number.isFinite)
+      ? payload
+      : null;
+  } catch {
+    return null;
+  }
+}
 const LINK7_TCP: Pose = { translation: [0, 0, 0], rotation: [0, 0, 0, 1] };
 type Page = "control" | "api" | "logs";
 type SafetyIntent = "parking" | "disconnect" | "disable" | "exit";
@@ -112,6 +132,7 @@ export default function App() {
   const pendingGeneration = useRef(0);
   const [tcpDraft, setTcpDraft] = useState<{
     pose: Pose;
+    payload: ToolPayload;
     restored: boolean;
   } | null>(null);
   const tcpApplying = useRef(false);
@@ -496,13 +517,23 @@ export default function App() {
   const openTcp = () => {
     const saved = !s.tcp_transform || tcpAtLink7 ? readSavedTcp() : null;
     const pose = saved ?? s.tcp_transform ?? LINK7_TCP;
+    const activePayload = s.tool_payload ?? BARE_TOOL;
+    const savedPayload =
+      activePayload.mass_kg === 0 ? readSavedPayload(s.side) : null;
+    const payload = savedPayload ?? activePayload;
     setTcpFields(
       [
         ...pose.translation.map((value) => value * 1000),
         ...rpy(pose.rotation),
+        payload.mass_kg,
+        ...payload.center_of_mass_m.map((value) => value * 1000),
       ].map(String),
     );
-    setTcpDraft({ pose, restored: saved !== null });
+    setTcpDraft({
+      pose,
+      payload,
+      restored: saved !== null || savedPayload !== null,
+    });
     setTcpError("");
   };
   const applyTcp = () => {
@@ -517,7 +548,24 @@ export default function App() {
           values.some((v) => !Number.isFinite(v))
         )
           throw new Error("请输入有效的 TCP 数值");
-        const [x, y, z, rx, ry, rz] = values;
+        const [x, y, z, rx, ry, rz, mass, ...center] = values;
+        if (mass < 0) throw new Error("请输入非负的工具质量");
+        const centerMetres = (axis: number) => {
+          const original = tcpDraft.payload.center_of_mass_m[axis];
+          return center[axis] === original * 1000
+            ? original
+            : center[axis] / 1000;
+        };
+        const payload: ToolPayload = {
+          mass_kg: mass,
+          center_of_mass_m: [centerMetres(0), centerMetres(1), centerMetres(2)],
+        };
+        const currentPayload = s.tool_payload ?? BARE_TOOL;
+        const payloadChanged =
+          payload.mass_kg !== currentPayload.mass_kg ||
+          payload.center_of_mass_m.some(
+            (value, axis) => value !== currentPayload.center_of_mass_m[axis],
+          );
         const angles = [rx, ry, rz];
         const { translation: originalTranslation, rotation: originalRotation } =
           tcpDraft.pose;
@@ -526,15 +574,19 @@ export default function App() {
           value === originalTranslation[axis] * 1000
             ? originalTranslation[axis]
             : value / 1000;
-        const applied = await api.configureTcp({
-          translation: [metres(x, 0), metres(y, 1), metres(z, 2)],
-          rotation: angles.every((angle, i) => angle === originalAngles[i])
-            ? originalRotation
-            : quaternion(angles),
-        });
+        const applied = await api.configureTcp(
+          {
+            translation: [metres(x, 0), metres(y, 1), metres(z, 2)],
+            rotation: angles.every((angle, i) => angle === originalAngles[i])
+              ? originalRotation
+              : quaternion(angles),
+          },
+          payloadChanged ? payload : undefined,
+        );
         setTcpDraft(null);
         try {
           localStorage.setItem(TCP_STORAGE_KEY, JSON.stringify(applied));
+          localStorage.setItem(payloadKey(s.side), JSON.stringify(payload));
         } catch {
           api.fail(new Error("TCP 已应用，无法保存到本机。"));
         }
@@ -548,12 +600,13 @@ export default function App() {
   const tcpField = (name: string, i: number) => (
     <label key={name}>
       <span>
-        {name} <small>{i < 3 ? "mm" : "°"}</small>
+        {name} <small>{i === 6 ? "kg" : i >= 3 && i < 6 ? "°" : "mm"}</small>
       </span>
       <input
         autoFocus={i === 0}
         type="number"
-        step="0.1"
+        step={i === 6 ? "0.001" : "0.1"}
+        min={i === 6 ? 0 : undefined}
         disabled={busy}
         value={tcpFields[i]}
         onChange={(e) =>
@@ -1081,7 +1134,9 @@ export default function App() {
             <span>
               {s.action?.mode === "return"
                 ? "返回收纳位"
-                : motionReason || "就绪"}
+                : s.jog_singularity_scale != null
+                  ? "接近奇异位形 · 已减速"
+                  : motionReason || "就绪"}
             </span>
             {space === "cartesian" && connected && !s.tcp_configured && (
               <button
@@ -1238,7 +1293,7 @@ export default function App() {
             aria-labelledby="tcp-title"
           >
             <div className="panel-heading">
-              <h2 id="tcp-title">TCP 偏移（相对 Link7）</h2>
+              <h2 id="tcp-title">工具设置（相对 Link7）</h2>
               <button
                 aria-label="关闭 TCP 配置"
                 disabled={busy}
@@ -1256,7 +1311,7 @@ export default function App() {
             >
               <p className="dialog-hint">
                 {tcpDraft.restored
-                  ? "已填入上次应用的 TCP。点击应用可恢复该偏移。"
+                  ? "已填入上次应用的工具设置。"
                   : "默认使用 Link7 法兰。输入工具相对法兰的偏移。"}
               </p>
               <div className="tcp-fields">{["X", "Y", "Z"].map(tcpField)}</div>
@@ -1264,6 +1319,16 @@ export default function App() {
                 <summary>旋转（Rx、Ry、Rz）</summary>
                 <div className="tcp-fields">
                   {["Rx", "Ry", "Rz"].map((name, i) => tcpField(name, i + 3))}
+                </div>
+              </details>
+              <details className="tcp-rotation">
+                <summary>
+                  负载{Number(tcpFields[6]) > 0 ? ` · ${tcpFields[6]} kg` : ""}
+                </summary>
+                <div className="tcp-fields">
+                  {["质量", "质心 X", "质心 Y", "质心 Z"].map((name, i) =>
+                    tcpField(name, i + 6),
+                  )}
                 </div>
               </details>
               {tcpError && (

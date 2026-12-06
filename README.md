@@ -50,7 +50,9 @@ src-tauri/target/release/bundle/macos/R1-7a Controller.app
 
 在 macOS 上，连接机械臂期间应用会向系统请求保持显示器点亮并防止闲置睡眠，断开或退出时释放。手动锁屏、合盖和强制锁定策略仍由 macOS 管理。[Apple 显示器电源接口](https://developer.apple.com/documentation/iokit/kiopmassertiontypepreventuseridledisplaysleep)
 
-程序先记录末端三向往返，再通过逐轴正反向、多速度运动辨识 Stribeck 摩擦，默认速度为 1/2/4°/s，最后用所选补偿重复同一组末端运动。Kp、Kd 与速度前馈权重保持原值。结果直接列出改了哪些关节、参数的原值与推荐值，并显示同一末端路线下七轴位置和速度跟随的变化。正常完成回原位、恢复起始参数，点击“应用推荐”才采用结果。停止则取消后续动作、减速并恢复参数。
+在控制页打开“校准”，生成预览并确认运动范围后开始自动优化。程序记录基线，逐轴比较不同补偿设置，再按同一路径复测。复测确认速度波动改善后，结果直接用于当前连接；无改善或用户停止时恢复起始参数。结果页可查看各轴的波动、位置跟随误差、温度和前后曲线，或恢复起始配置。
+
+关节结果还显示起动和换向延迟、追赶峰值及保持偏差。打开“设置 TCP”的负载区可填写工具质量与相对 Link7 的质心。录制记录中的“分析”可查看规划到实际下发、实际下发到反馈的误差。
 
 弹窗提供位置、速度、跟随误差曲线，以及基线/末端前后对照，支持旧报告导入。报告与完整时间曲线异步保存到 SQLite，保留最近 100 份。刚完成的报告可立即查看和下载，无需等待写盘；重启后从数据库读取。操作见[校准试用流程](docs/low-speed-calibration-test-plan.md)，输入输出见[校准接口](docs/implementation-contract.md#510-低速稳定性校准)。
 
@@ -94,7 +96,7 @@ cargo run --manifest-path src-tauri/Cargo.toml --example analyze_trace -- /path/
 
 ## 开发与测试
 
-当前开发与测试平台为 macOS arm64，Windows 和 Linux 尚未测试。发送时间对齐版本 `799f759` 已由用户真机测试，运动仍有抖动。新增拖动示教与轨迹重放尚未真机验证；低速校准的实际减抖效果需要同条件前后对照。软件检查与构建结果见[测试记录](docs/implementation-status.md)，方案依据见[补偿方案调查](docs/research/motion-compensation-repositories-2026-11-21.md)。
+当前开发与离线测试平台为 macOS arm64。已有真机记录显示，旧版在低速点动时仍有顿挫。本版的自动校准、示教重定时、笛卡尔点动和工具负载补偿需要在同一台机械臂上复测。宇树 SDK 报文、固定曲线和官方回放的采样对照可用 Rust 测试复现。Windows 和 Linux 尚未测试。[运动优化与验收方案](docs/motion-optimization-plan.md) · [宇树对照数据](src-tauri/tests/fixtures/unitree-parity.md)
 
 个人自用项目，采用 vibe coding 方式开发。
 

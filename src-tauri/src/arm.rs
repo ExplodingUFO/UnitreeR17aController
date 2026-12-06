@@ -9,10 +9,10 @@ use crate::{
     journal::{Journal, JournalStats, TraceData},
     kinematics::{
         self, CartesianPath, CartesianPlanning, Frame, HoldPose, Kinematics, LocalTarget,
-        MotionLimits, Pose, SmoothingState, StepInput, TcpPosePath,
+        MotionLimits, Pose, SmoothingState, StepInput, TcpPosePath, ToolPayload,
     },
     protocol::{
-        BusError, BusHandle, DriveMode, Feedback, ReceivedFeedback, SentReference, Setpoint,
+        BusError, BusHandle, DriveMode, Feedback, ReceivedFeedback, Setpoint,
         motor_fault_description,
     },
     reference::{CartesianGuard, MAX_REFERENCE_AGE, Reference, Sampling, TcpMoveGuard},
@@ -132,6 +132,9 @@ pub struct Snapshot {
     pub tcp: Option<Pose>,
     pub tcp_transform: Option<Pose>,
     pub tcp_configured: bool,
+    pub tool_payload: ToolPayload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jog_singularity_scale: Option<f64>,
     pub feedback_age_ms: Option<u64>,
     pub action: Option<ActionSnapshot>,
     pub last_result: Option<CommandResult>,
@@ -144,6 +147,8 @@ pub struct Snapshot {
     pub calibration: Option<CalibrationStatus>,
     pub motion_tuning: MotionTuning,
     pub teaching: Option<TeachingStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_terminal: Option<ReplayTerminal>,
     pub teaching_mode: Option<TeachingModeStatus>,
     pub teaching_recording: Option<TeachingStatus>,
     pub latest_teaching: Option<TeachingSummary>,
@@ -210,6 +215,10 @@ pub enum Operation {
     ClearFault,
     ConfigureTcp {
         tcp: Pose,
+    },
+    ConfigureTool {
+        tcp: Pose,
+        tool_payload: ToolPayload,
     },
     ConfigureServo {
         config: Box<ServoTuning>,
@@ -295,6 +304,7 @@ impl Operation {
             Self::Disable { .. } => "disable",
             Self::ClearFault => "clear_fault",
             Self::ConfigureTcp { .. } => "configure_tcp",
+            Self::ConfigureTool { .. } => "configure_tool",
             Self::ConfigureServo { .. } => "configure_servo",
             Self::ConfigureMotion { .. } => "configure_motion",
             Self::CalibrateStart { .. } => "calibrate_start",
@@ -548,6 +558,10 @@ struct Observation {
     at: Instant,
 }
 #[derive(Clone, Copy)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "TCP path stays inline with the copyable motion state"
+)]
 enum MotionMode {
     Continuous,
     Step,
@@ -625,6 +639,24 @@ struct TeachingReplay {
     peak_error: (usize, f64),
 }
 
+#[derive(Clone, Serialize)]
+pub struct ReplayTerminal {
+    request_id: String,
+    trajectory_id: String,
+    elapsed_ms: f64,
+    approach_duration_ms: f64,
+    approach_origin: [f64; 7],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wire: Option<teaching::PlaybackWire>,
+    feedback: ReplayTerminalFeedback,
+}
+
+#[derive(Clone, Serialize)]
+struct ReplayTerminalFeedback {
+    elapsed_ms: [f64; 7],
+    q: [f64; 7],
+}
+
 #[derive(Clone, Copy)]
 enum CalibrationStep {
     Configure,
@@ -632,6 +664,10 @@ enum CalibrationStep {
     Moving,
     Identifying,
     Restore,
+}
+enum StopHandoff {
+    Calibration(Arc<Playback>),
+    Jog,
 }
 struct CalibrationPlan {
     phase: String,
@@ -659,11 +695,13 @@ struct CalibrationRun {
     step: CalibrationStep,
     collectors: [Collector; 7],
     started: Instant,
-    observed: Option<Instant>,
+    observed: [Option<Instant>; 7],
+    baseline_hold_until: Option<Instant>,
     feedback_wait: Option<Instant>,
-    sent: VecDeque<SentReference>,
     identification: Option<Receiver<Vec<crate::friction::Identification>>>,
     observations: calibration::ObservationRecording,
+    identification_started: bool,
+    max_trials: usize,
     after_added: bool,
     proposed: Option<ServoTuning>,
     points: calibration::Recording<Point>,
@@ -721,12 +759,6 @@ impl CalibrationRun {
         }
     }
 }
-fn calibration_reference(sent: &VecDeque<SentReference>, at: Instant) -> Option<SentReference> {
-    sent.iter()
-        .rev()
-        .find(|sent| sent.completed_at <= at)
-        .copied()
-}
 struct Core {
     journal: Journal,
     model: Option<Arc<Kinematics>>,
@@ -747,8 +779,12 @@ struct Core {
     control_seq: u64,
     control_at: Instant,
     stop_path: Option<CartesianPath>,
-    pending_calibration_stop: Option<(u64, Arc<Playback>)>,
+    pending_stop: Option<(u64, StopHandoff)>,
     tcp: Option<Pose>,
+    tool_payload: ToolPayload,
+    payload_transition: Option<(Instant, ToolPayload)>,
+    jog_singularity_scale: Option<f64>,
+    last_jog_recovery: Option<Instant>,
     enabled: bool,
     close_requested: bool,
     phase: Phase,
@@ -761,6 +797,7 @@ struct Core {
     teaching: Option<TeachingRun>,
     teaching_mode: Option<TeachingModeRun>,
     replay: Option<TeachingReplay>,
+    replay_terminal: Option<ReplayTerminal>,
     last_teaching: Option<Arc<TeachingCapture>>,
     pending_teachings: VecDeque<Arc<TeachingCapture>>,
     /// A measured-position hold must not be integrated from an older command.
@@ -815,8 +852,12 @@ impl Core {
             control_seq: 0,
             control_at: Instant::now(),
             stop_path: None,
-            pending_calibration_stop: None,
+            pending_stop: None,
             tcp: None,
+            tool_payload: ToolPayload::default(),
+            payload_transition: None,
+            jog_singularity_scale: None,
+            last_jog_recovery: None,
             enabled: false,
             close_requested: false,
             phase: Phase::Disconnected,
@@ -829,6 +870,7 @@ impl Core {
             teaching: None,
             teaching_mode: None,
             replay: None,
+            replay_terminal: None,
             last_teaching: None,
             pending_teachings: VecDeque::new(),
             absolute_hold: false,
@@ -1014,8 +1056,11 @@ impl Core {
                 self.record_tcp_result(motion, status, code, message, now, measured_tcp);
             } else {
                 if let Some(program) = motion.planned {
-                    self.pending_calibration_stop = Some((self.reference_version, program));
+                    self.pending_stop =
+                        Some((self.reference_version, StopHandoff::Calibration(program)));
                     self.absolute_hold = false;
+                } else if matches!(motion.mode, MotionMode::Continuous) {
+                    self.pending_stop = Some((self.reference_version, StopHandoff::Jog));
                 }
                 if !motion.calibration {
                     self.record(&motion.request_id, status, code, message);
@@ -1024,7 +1069,7 @@ impl Core {
         }
         self.bump_generation();
         self.stopping = self.enabled
-            && (!self.settle_calibration_stop(now)
+            && (!self.settle_pending_stop(now)
                 || self.velocity.iter().any(|v| v.abs() > 1e-12)
                 || self.acceleration.iter().any(|a| a.abs() > 1e-12));
         if !self.stopping {
@@ -1033,15 +1078,44 @@ impl Core {
         self.phase();
         self.dirty = true;
     }
-    fn settle_calibration_stop(&mut self, now: Instant) -> bool {
+    fn settle_pending_stop(&mut self, now: Instant) -> bool {
         use std::task::Poll;
-        let Some((epoch, program)) = &self.pending_calibration_stop else {
+        let Some((epoch, handoff)) = &self.pending_stop else {
             return true;
         };
         let receipt = self
             .bus
             .as_ref()
             .map_or(Poll::Ready(None), BusHandle::settled_reference);
+        if matches!(handoff, StopHandoff::Jog) {
+            let Poll::Ready(sent) = receipt else {
+                return false;
+            };
+            if let Some(sent) = sent.filter(|sent| sent.epoch == *epoch) {
+                let recovery = self
+                    .bus
+                    .as_ref()
+                    .and_then(BusHandle::latest_jog_recovery)
+                    .filter(|recovery| recovery.epoch == *epoch);
+                if sent.fallback_hold {
+                    self.reference = sent.q;
+                    self.stop_path = None;
+                    self.absolute_hold = true;
+                    self.reset_derivatives();
+                } else if let Some(recovery) = recovery {
+                    self.reference = sent.q;
+                    self.velocity = sent.dq;
+                    if recovery.completed_at == sent.completed_at {
+                        self.acceleration = recovery.acceleration;
+                    }
+                }
+            }
+            self.pending_stop = None;
+            return true;
+        }
+        let StopHandoff::Calibration(program) = handoff else {
+            unreachable!()
+        };
         // A seven-packet write can finish after this control tick started.
         let checked_at = now.max(Instant::now());
         let checked_at = match receipt {
@@ -1087,7 +1161,7 @@ impl Core {
             self.velocity = [0.0; 7];
             self.acceleration = [0.0; 7];
         }
-        self.pending_calibration_stop = None;
+        self.pending_stop = None;
         true
     }
     fn fault(&mut self, code: &str, message: impl Into<String>) {
@@ -1370,6 +1444,10 @@ impl Core {
                     self.reference_epoch.clone(),
                 )
                 .map_err(|e| ApiError::new("connect_failed", e))?;
+                if self.side != side {
+                    self.tool_payload = ToolPayload::default();
+                }
+                self.payload_transition = None;
                 if self.side != side || self.tcp.is_none() {
                     // Link7 itself is a usable jog reference on a bare flange.
                     // A user-supplied tool transform replaces it explicitly.
@@ -1453,20 +1531,9 @@ impl Core {
                 self.clear_pending = [true; 7];
                 self.clear_request = Some((id.into(), now));
             }
-            Operation::ConfigureTcp { mut tcp } => {
-                if self.motion.is_some() || self.stopping || self.enable_request.is_some() {
-                    return Err(ApiError::new("motion_busy", "当前动作尚未结束"));
-                }
-                let norm = tcp.rotation.iter().fold(0.0_f64, |norm, q| norm.hypot(*q));
-                if tcp.translation.iter().any(|q| !q.is_finite())
-                    || !norm.is_finite()
-                    || norm == 0.0
-                {
-                    return Err(ApiError::new("invalid_tcp", "TCP 参数无效"));
-                }
-                tcp.rotation.iter_mut().for_each(|q| *q /= norm);
-                self.tcp = Some(tcp);
-                self.bump_generation();
+            Operation::ConfigureTcp { tcp } => self.configure_tool(tcp, None, now)?,
+            Operation::ConfigureTool { tcp, tool_payload } => {
+                self.configure_tool(tcp, Some(tool_payload), now)?;
             }
             Operation::ConfigureServo { config } => {
                 if self.bus.is_none()
@@ -1576,6 +1643,7 @@ impl Core {
                 self.reference = anchor;
                 self.reset_derivatives();
                 self.absolute_hold = false;
+                self.replay_terminal = None;
                 self.replay = Some(TeachingReplay {
                     request_id: id.into(),
                     started: now,
@@ -1976,6 +2044,8 @@ impl Core {
             progress: 0.0,
             elapsed_ms: None,
             approach_duration_ms: None,
+            approach_origin: None,
+            wire: None,
             trajectory_id: Some(run.id.clone()),
         })
     }
@@ -2002,6 +2072,19 @@ impl Core {
                 },
                 elapsed_ms: Some(elapsed * 1000.0),
                 approach_duration_ms: Some(run.program.approach_duration() * 1000.0),
+                approach_origin: Some(run.program.approach_origin()),
+                wire: self
+                    .bus
+                    .as_ref()
+                    .and_then(BusHandle::latest_wire)
+                    .filter(|wire| {
+                        wire.epoch == self.reference_version && wire.completed_at >= run.started
+                    })
+                    .map(|wire| teaching::PlaybackWire {
+                        elapsed_ms: wire.completed_at.duration_since(run.started).as_secs_f64()
+                            * 1000.0,
+                        q: wire.q,
+                    }),
                 trajectory_id: Some(run.program.trajectory_id().into()),
             }
         })
@@ -2060,9 +2143,12 @@ impl Core {
                 .validate()
                 .map_err(|e| ApiError::new("invalid_motion", e))?;
         }
-        let axes = settings
-            .axis
-            .map_or_else(|| (0..7).collect::<Vec<_>>(), |axis| vec![axis]);
+        let axes = match settings.axis {
+            Some(axis) => vec![axis],
+            // Start with J2, where the existing low-speed capture has the clearest signal.
+            None if settings.auto_optimize => vec![1, 0, 2, 3, 4, 5, 6],
+            None => (0..7).collect(),
+        };
         let mut queue: Vec<_> = axes
             .iter()
             .map(|axis| CalibrationPlan {
@@ -2079,7 +2165,11 @@ impl Core {
             .is_some_and(|p| !p.segments.is_empty())
         {
             queue.insert(
-                0,
+                if settings.auto_optimize {
+                    queue.len()
+                } else {
+                    0
+                },
                 CalibrationPlan {
                     phase: "cartesian_before".into(),
                     axis: 0,
@@ -2088,7 +2178,12 @@ impl Core {
                 },
             );
         }
-        let trial_count = if queue.iter().any(|trial| trial.cartesian) {
+        let has_cartesian = queue.iter().any(|trial| trial.cartesian);
+        let trial_count = if settings.auto_optimize {
+            // Per axis: baseline, fitted/disabled friction, independent baseline and
+            // winner retest. Only the worst measured axis explores Kd and velocity FF.
+            axes.len() * 5 + 3 + 2 * usize::from(has_cartesian)
+        } else if has_cartesian {
             axes.len() * 2 + 2
         } else {
             axes.len() * 3
@@ -2117,6 +2212,7 @@ impl Core {
                 center_reference: anchor,
                 center_measured: measured,
                 tcp: self.tcp,
+                tool_payload: Some(self.tool_payload),
                 baseline: self.servo_tuning,
                 recommended: None,
                 trials: Vec::with_capacity(20),
@@ -2137,14 +2233,16 @@ impl Core {
             step: CalibrationStep::Configure,
             collectors: std::array::from_fn(|axis| Collector::new(axis, measured)),
             started: now,
-            observed: None,
+            observed: [None; 7],
+            baseline_hold_until: None,
             feedback_wait: None,
-            sent: VecDeque::with_capacity(32),
             identification: None,
             observations: calibration::ObservationRecording::new(
                 recording_budget,
                 observation_groups,
             ),
+            identification_started: false,
+            max_trials: trial_count,
             after_added: false,
             proposed: None,
             points: calibration::Recording::new(recording_budget, trial_count),
@@ -2161,26 +2259,10 @@ impl Core {
     }
     fn calibration_snapshot(&self, run: &CalibrationRun) -> CalibrationStatus {
         let restoring = matches!(run.step, CalibrationStep::Restore);
-        let axes = if run.report.settings.axis.is_some() {
-            1
-        } else {
-            7
-        };
         let total = if run.after_added {
             run.queue.len()
         } else {
-            (if run
-                .report
-                .settings
-                .cartesian
-                .as_ref()
-                .is_some_and(|p| !p.segments.is_empty())
-            {
-                axes * 2 + 2
-            } else {
-                axes * 3
-            })
-            .max(run.queue.len())
+            run.max_trials.max(run.queue.len())
         };
         let phase = &run.queue[run.trial.min(run.queue.len() - 1)].phase;
         CalibrationStatus {
@@ -2191,6 +2273,8 @@ impl Core {
                 "restoring"
             } else if matches!(run.step, CalibrationStep::Identifying) {
                 "identifying"
+            } else if phase.starts_with("candidate_") {
+                "candidate"
             } else if phase == "after" {
                 "validation"
             } else {
@@ -2291,6 +2375,7 @@ impl Core {
         self.finish_calibration(run);
     }
     fn start_friction_identification(&self, run: &mut CalibrationRun) {
+        run.identification_started = true;
         let data = std::mem::replace(
             &mut run.observations,
             calibration::ObservationRecording::new(0, 1),
@@ -2298,12 +2383,24 @@ impl Core {
         let model = self.model.as_ref().unwrap().clone();
         let settings = run.report.settings.clone();
         let baseline = run.report.baseline;
+        let tool_payload = run.report.tool_payload;
         let (sender, receiver) = bounded(1);
         match std::thread::Builder::new()
             .name("friction-identification".into())
             .spawn(move || {
+                let samples = data.into_samples();
                 let identified =
-                    calibration::identify(&data.into_samples(), &model, &settings, &baseline);
+                    if settings.auto_optimize || tool_payload.is_some_and(|p| p.mass_kg > 0.0) {
+                        calibration::identify_with_payload(
+                            &samples,
+                            &model,
+                            &settings,
+                            &baseline,
+                            tool_payload.as_ref(),
+                        )
+                    } else {
+                        calibration::identify(&samples, &model, &settings, &baseline)
+                    };
                 // Stopping drops the receiver. A late analysis result cannot
                 // change the arm's configuration or restart its program.
                 let _ = sender.try_send(identified);
@@ -2324,7 +2421,151 @@ impl Core {
             }
         }
     }
+    fn add_auto_candidates(run: &mut CalibrationRun) {
+        let baselines = run.report.trials.iter().filter(|t| t.phase == "baseline");
+        let measurable = baselines.filter_map(|trial| {
+            Some((
+                trial.axis?,
+                calibration::auto_joint_ripple(trial.metrics.as_ref()?)?,
+            ))
+        });
+        let worst = measurable
+            .clone()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(axis, _)| axis);
+        for (axis, ripple) in measurable {
+            if ripple == 0.0 {
+                continue;
+            }
+            let fit = run.report.identification.iter().find(|f| f.axis == axis);
+            for (phase, config) in calibration::auto_candidates(
+                &run.report.settings,
+                run.report.baseline,
+                axis,
+                fit,
+                Some(axis) == worst,
+            ) {
+                run.queue.push(CalibrationPlan {
+                    phase: phase.into(),
+                    axis,
+                    config,
+                    cartesian: false,
+                });
+            }
+        }
+    }
+
+    // Selection and validation use different physical passes. The reported improvement
+    // is the smallest verified change on any selected axis; one axis cannot offset another.
+    fn confirm_auto_calibration(run: &mut CalibrationRun) -> Option<f64> {
+        let proposed = run.proposed?;
+        let report = &mut run.report;
+        let mut weakest: Option<f64> = None;
+        let mut tracking_repeat = [None; 7];
+        for choice in &mut report.choices {
+            let trial = |phase: &str| {
+                report
+                    .trials
+                    .iter()
+                    .find(|t| t.phase == phase && t.axis == Some(choice.axis))
+            };
+            let control = trial("baseline_check")?;
+            let after = trial("after")?;
+            if control.config != report.baseline || after.config != proposed {
+                return None;
+            }
+            choice.after_index = Some(after.index);
+            let independent = control.metrics.as_ref()?;
+            let measured = after.metrics.as_ref()?;
+            let baseline = report.trials.get(choice.baseline_index)?.metrics.as_ref()?;
+            let gain = calibration::auto_confirm(baseline, independent, measured)?;
+            tracking_repeat[choice.axis] =
+                Some((baseline.tracking_rms - independent.tracking_rms).abs());
+            weakest = Some(weakest.map_or(gain, |value| value.min(gain)));
+            choice.velocity_change =
+                Self::relative_reduction(baseline.velocity_rms, measured.velocity_rms);
+            choice.tracking_change =
+                Self::relative_reduction(baseline.tracking_rms, measured.tracking_rms);
+        }
+        if let Some(before) = report.trials.iter().find(|t| t.phase == "cartesian_before") {
+            let after = report
+                .trials
+                .iter()
+                .find(|t| t.phase == "cartesian_after")?;
+            if after.config != proposed || before.config != report.baseline {
+                return None;
+            }
+            if !Self::cartesian_retest_ok(
+                before.metrics_by_joint.as_deref()?,
+                after.metrics_by_joint.as_deref()?,
+                tracking_repeat,
+            ) {
+                return None;
+            }
+        }
+        weakest
+    }
+
+    fn cartesian_retest_ok(
+        before: &[Option<calibration::Metrics>],
+        after: &[Option<calibration::Metrics>],
+        joint_repeat: [Option<f64>; 7],
+    ) -> bool {
+        const RIPPLE_ROUND_OFF: f64 = 1e-12;
+        if before.len() != 7 || after.len() != 7 {
+            return false;
+        }
+        let mut compared_motion = false;
+        let mut before_norm = 0.0_f64;
+        let mut after_norm = 0.0_f64;
+        for ((baseline, retest), repeat) in before.iter().zip(after).zip(joint_repeat) {
+            let (baseline, retest) = match (baseline, retest) {
+                (None, None) if repeat.is_none() => continue,
+                (Some(b), Some(a)) => (b, a),
+                _ => return false,
+            };
+            // Even a constant command can acquire a sustained position offset.
+            let position_allowance = baseline
+                .tracking_repeatability
+                .unwrap_or(0.0)
+                .max(repeat.unwrap_or(0.0));
+            if !calibration::auto_tracking_ok(baseline, retest, position_allowance)
+                || !retest.tracking_peak.is_finite()
+                || retest.tracking_peak
+                    > baseline.tracking_peak + position_allowance + RIPPLE_ROUND_OFF
+                || !calibration::auto_effort_ok(baseline, baseline, retest)
+            {
+                return false;
+            }
+            let Some((b, a)) = calibration::auto_ripple_pair(baseline, retest) else {
+                // A modified joint that contributed measurable motion on the original
+                // trajectory must reproduce it. Unmatched incidental motion on other
+                // channels contributes no velocity evidence to the pooled comparison.
+                if repeat.is_some() && calibration::auto_ripple(baseline).is_some() {
+                    return false;
+                }
+                continue;
+            };
+            if repeat.is_some() && a > b + RIPPLE_ROUND_OFF {
+                return false;
+            }
+            before_norm = before_norm.hypot(b);
+            after_norm = after_norm.hypot(a);
+            compared_motion = true;
+        }
+        compared_motion && after_norm <= before_norm + RIPPLE_ROUND_OFF
+    }
+
+    fn relative_reduction(before: f64, after: f64) -> f64 {
+        if before > 0.0 {
+            1.0 - after / before
+        } else {
+            0.0
+        }
+    }
+
     fn extend_calibration_plan(run: &mut CalibrationRun) {
+        let auto = run.report.settings.auto_optimize;
         if !run.after_added {
             run.after_added = true;
             let mut proposed = run.report.baseline;
@@ -2341,10 +2582,18 @@ impl Core {
                     .report
                     .trials
                     .iter()
-                    .filter(|t| t.phase == "candidate" && t.axis == Some(axis))
+                    .filter(|t| {
+                        (t.phase == "candidate" || t.phase.starts_with("candidate_"))
+                            && t.axis == Some(axis)
+                    })
                     .cloned()
                     .collect::<Vec<_>>();
-                let Some(best) = calibration::recommend(baseline, &candidates) else {
+                let best = if auto {
+                    calibration::auto_recommend(baseline, &candidates)
+                } else {
+                    calibration::recommend(baseline, &candidates)
+                };
+                let Some(best) = best else {
                     continue;
                 };
                 let selected = &run.report.trials[best];
@@ -2369,20 +2618,32 @@ impl Core {
                     baseline_index: baseline.index,
                     candidate_index: best,
                     after_index: None,
-                    velocity_change: if before.velocity_rms > 0.0 {
-                        1.0 - after.velocity_rms / before.velocity_rms
-                    } else {
-                        0.0
-                    },
-                    tracking_change: if before.tracking_rms > 0.0 {
-                        1.0 - after.tracking_rms / before.tracking_rms
-                    } else {
-                        0.0
-                    },
+                    velocity_change: Self::relative_reduction(
+                        before.velocity_rms,
+                        after.velocity_rms,
+                    ),
+                    tracking_change: Self::relative_reduction(
+                        before.tracking_rms,
+                        after.tracking_rms,
+                    ),
                 });
             }
             if !run.report.choices.is_empty() {
                 run.proposed = Some(proposed);
+                if auto {
+                    for choice in &run.report.choices {
+                        for (phase, config) in
+                            [("after", proposed), ("baseline_check", run.report.baseline)]
+                        {
+                            run.queue.push(CalibrationPlan {
+                                phase: phase.into(),
+                                axis: choice.axis,
+                                config,
+                                cartesian: false,
+                            });
+                        }
+                    }
+                }
             }
             if run
                 .report
@@ -2390,6 +2651,7 @@ impl Core {
                 .cartesian
                 .as_ref()
                 .is_some_and(|p| !p.segments.is_empty())
+                && (!auto || run.proposed.is_some())
             {
                 run.queue.push(CalibrationPlan {
                     phase: "cartesian_after".into(),
@@ -2399,7 +2661,10 @@ impl Core {
                 });
                 return;
             }
-            if run.proposed.is_some() {
+            if auto && run.trial < run.queue.len() {
+                return;
+            }
+            if !auto && run.proposed.is_some() {
                 for trial in run.report.trials.iter().filter(|t| t.phase == "baseline") {
                     run.queue.push(CalibrationPlan {
                         phase: "after".into(),
@@ -2410,6 +2675,11 @@ impl Core {
                 }
                 return;
             }
+        }
+        if auto {
+            // Only evaluate and publish adoption at the stationary terminal transition.
+            run.step = CalibrationStep::Restore;
+            return;
         }
         let mut before_total = 0.0;
         let mut after_total = 0.0;
@@ -2511,14 +2781,6 @@ impl Core {
             self.calibration = Some(run);
             return;
         }
-        if let Some(sent) = latest
-            && run.sent.back().is_none_or(|last| sent.at > last.at)
-        {
-            if run.sent.len() == 32 {
-                run.sent.pop_front();
-            }
-            run.sent.push_back(sent);
-        }
         if run.feedback_wait.is_none()
             && !run.report.trials.is_empty()
             && !matches!(run.step, CalibrationStep::Identifying)
@@ -2526,6 +2788,11 @@ impl Core {
             && let Ok(feedback) = self.measured(now)
         {
             run.last_sample = now;
+            let wire = self
+                .bus
+                .as_ref()
+                .and_then(BusHandle::latest_wire)
+                .filter(|wire| latest.is_some_and(|sent| sent.completed_at == wire.completed_at));
             run.points.push(
                 (run.trial.min(run.report.trials.len() - 1), 0),
                 Point {
@@ -2538,7 +2805,9 @@ impl Core {
                         .axis
                         .unwrap_or(run.axis()),
                     reference: self.reference,
-                    command: latest.map(|sent| sent.q),
+                    command: wire
+                        .map(|sent| sent.q)
+                        .or_else(|| latest.map(|sent| sent.q)),
                     feedback,
                     velocity: latest.map_or(self.velocity, |sent| sent.dq),
                     feedback_velocity: std::array::from_fn(|i| {
@@ -2571,38 +2840,85 @@ impl Core {
                 },
             );
         }
-        if matches!(run.step, CalibrationStep::Moving) {
+        let moving = matches!(run.step, CalibrationStep::Moving) && self.motion.is_some();
+        let auto = run.report.settings.auto_optimize;
+        let hold_clock = self
+            .payload_transition
+            .map(|(started, _)| started + Duration::from_secs_f64(default_teaching_transition()));
+        let holding = auto && run.baseline_hold_until.is_some() && !moving;
+        if (matches!(run.step, CalibrationStep::Moving) || holding)
+            && let Ok(q) = self.measured(now)
+        {
             let axis = run.axis();
-            if let Some(at) = self.feedback[axis]
-                .as_ref()
-                .map(|o| o.at)
-                .filter(|at| run.observed.is_none_or(|last| *at > last))
-            {
-                run.observed = Some(at);
-                if let Ok(q) = self.measured(now) {
-                    if run.queue[run.trial].phase == "baseline" {
-                        let feedback = &self.feedback[axis].as_ref().unwrap().value;
-                        run.observations.push(
-                            (run.trial, run.leg),
-                            calibration::Observation::new(
-                                axis,
-                                at.saturating_duration_since(run.started).as_micros() as u64,
-                                q,
-                                feedback.dq,
-                                feedback.tau,
-                            ),
-                        );
+            for (i, collector) in run.collectors.iter_mut().enumerate() {
+                let feedback = self.feedback[if auto { i } else { axis }].as_ref().unwrap();
+                let at = feedback.at;
+                if (holding && hold_clock.is_some_and(|settled| at < settled))
+                    || run.observed[i].is_some_and(|last| at <= last)
+                {
+                    continue;
+                }
+                run.observed[i] = Some(at);
+                let at_us = at.saturating_duration_since(run.started).as_micros() as u64;
+                let sent = self.bus.as_ref().and_then(|bus| bus.reference_at(at));
+                let reference_velocity = if auto {
+                    let Some(sent) = sent.filter(|s| {
+                        !s.fallback_hold
+                            && !matches!(s.calibration_phase, Some(PlaybackPhase::Held { .. }))
+                            && s.epoch == self.reference_version
+                            && at.saturating_duration_since(s.completed_at) <= MAX_REFERENCE_AGE
+                            && (!moving || self.motion.as_ref().is_some_and(|m| s.at >= m.started))
+                    }) else {
+                        if moving {
+                            collector.break_window();
+                            if i == axis {
+                                run.observations.break_window();
+                            }
+                        }
+                        continue;
+                    };
+                    let sent_us = sent
+                        .completed_at
+                        .saturating_duration_since(run.started)
+                        .as_micros() as u64;
+                    let encoded = self
+                        .bus
+                        .as_ref()
+                        .and_then(|bus| bus.wired_reference_at(at))
+                        .filter(|wire| wire.completed_at == sent.completed_at)
+                        .map_or(sent.q, |wire| wire.q);
+                    if !collector.observe_sent(
+                        at_us,
+                        sent_us,
+                        encoded,
+                        q,
+                        feedback.value.tau,
+                        moving,
+                    ) {
+                        continue;
                     }
-                    let sent = calibration_reference(&run.sent, at);
-                    let moving = self.motion.is_some();
-                    for collector in &mut run.collectors {
-                        collector.observe(
-                            at.saturating_duration_since(run.started).as_micros() as u64,
-                            sent.map_or(self.reference, |s| s.q),
-                            q,
-                            moving,
-                        );
-                    }
+                    Some(sent.dq[i])
+                } else {
+                    collector.observe(at_us, sent.map_or(self.reference, |s| s.q), q, moving);
+                    None
+                };
+                if i == axis
+                    && run.queue[run.trial].phase == "baseline"
+                    && (moving || (holding && collector.settled_hold()))
+                {
+                    let observation = calibration::Observation::new(
+                        axis,
+                        at_us,
+                        q,
+                        feedback.value.dq,
+                        feedback.value.tau,
+                    );
+                    let observation = match (moving, reference_velocity) {
+                        (true, Some(velocity)) => observation.with_reference_velocity(velocity),
+                        (true, None) => observation,
+                        (false, _) => observation.holding(),
+                    };
+                    run.observations.push((run.trial, run.leg), observation);
                 }
             }
         }
@@ -2641,10 +2957,15 @@ impl Core {
                         run.collectors = std::array::from_fn(|axis| {
                             Collector::new(axis, run.report.center_measured)
                         });
-                        run.leg = 0;
                         run.step = CalibrationStep::Move;
-                        run.observed = None;
-                        run.sent.clear();
+                        let hold_from = now.max(hold_clock.unwrap_or(now));
+                        run.baseline_hold_until =
+                            if run.report.settings.auto_optimize && !run.cartesian() {
+                                Some(hold_from + Duration::from_millis(200))
+                            } else {
+                                hold_clock.filter(|settled| *settled > now)
+                            };
+                        run.observed = [None; 7];
                     }
                     Err(e) if e.code == "motion_busy" => {}
                     Err(e) => failure = Some(e),
@@ -2656,18 +2977,22 @@ impl Core {
                     Ok(identified) => {
                         run.identification = None;
                         run.report.identification = identified;
-                        for fit in &run.report.identification {
-                            if let Some(config) = calibration::fitted_config(
-                                &run.report.settings,
-                                run.report.baseline,
-                                fit,
-                            ) {
-                                run.queue.push(CalibrationPlan {
-                                    phase: "candidate".into(),
-                                    axis: fit.axis,
-                                    config,
-                                    cartesian: false,
-                                });
+                        if run.report.settings.auto_optimize {
+                            Self::add_auto_candidates(&mut run);
+                        } else {
+                            for fit in &run.report.identification {
+                                if let Some(config) = calibration::fitted_config(
+                                    &run.report.settings,
+                                    run.report.baseline,
+                                    fit,
+                                ) {
+                                    run.queue.push(CalibrationPlan {
+                                        phase: "candidate".into(),
+                                        axis: fit.axis,
+                                        config,
+                                        cartesian: false,
+                                    });
+                                }
                             }
                         }
                         run.step = CalibrationStep::Configure;
@@ -2678,11 +3003,14 @@ impl Core {
                     Err(crossbeam_channel::TryRecvError::Empty) => {}
                     Err(crossbeam_channel::TryRecvError::Disconnected) => {
                         run.identification = None;
+                        run.step = CalibrationStep::Configure;
                         Self::extend_calibration_plan(&mut run);
                     }
                 }
             }
+            CalibrationStep::Move if run.baseline_hold_until.is_some_and(|until| now < until) => {}
             CalibrationStep::Move => {
+                run.baseline_hold_until = None;
                 let leg = run.legs[run.leg].clone();
                 let id = format!("cal:{}:{}:{}", run.report.id, run.trial, run.leg);
                 let started = match leg {
@@ -2713,12 +3041,7 @@ impl Core {
             CalibrationStep::Moving => {
                 if self.motion.is_none() && !self.stopping {
                     for collector in &mut run.collectors {
-                        collector.observe(
-                            now.saturating_duration_since(run.started).as_micros() as u64,
-                            self.reference,
-                            self.measured(now).unwrap_or(run.report.center_measured),
-                            false,
-                        );
+                        collector.finish_leg();
                     }
                     run.leg += 1;
                     run.step = CalibrationStep::Move;
@@ -2733,7 +3056,7 @@ impl Core {
                         run.trial += 1;
                         run.step = CalibrationStep::Configure;
                         if run.trial == run.queue.len() {
-                            if run.report.identification.is_empty() && !run.after_added {
+                            if !run.identification_started && !run.after_added {
                                 self.start_friction_identification(&mut run);
                             } else {
                                 Self::extend_calibration_plan(&mut run);
@@ -2744,8 +3067,43 @@ impl Core {
             }
             CalibrationStep::Restore => {
                 if self.motion.is_none() && !self.stopping && self.at_rest() {
-                    if self.servo_tuning != run.report.baseline {
-                        self.servo_tuning = run.report.baseline;
+                    let mut final_config = run.report.baseline;
+                    if run.report.settings.auto_optimize
+                        && !run.cancelled
+                        && run.report.fault.is_none()
+                    {
+                        if self.close_requested
+                            || self.bus.is_none()
+                            || self.lease.as_ref().is_none_or(|lease| lease.expires <= now)
+                        {
+                            run.report.outcome = "cancelled".into();
+                            run.report.message = "连接或控制权已结束，已恢复起始参数".into();
+                        } else if let Some(gain) = Self::confirm_auto_calibration(&mut run) {
+                            final_config = run.proposed.expect("confirmed configuration");
+                            run.report.recommended = Some(final_config);
+                            run.report.improvement = Some(gain);
+                            run.report.outcome = "improved".into();
+                            run.report.message = "独立复测通过，已在当前连接采用参数".into();
+                        } else {
+                            run.report.message = if run.proposed.is_some() {
+                                "独立复测未确认改善，已恢复起始参数"
+                            } else {
+                                if !run.report.trials.iter().any(|t| {
+                                    t.phase == "baseline"
+                                        && t.metrics
+                                            .as_ref()
+                                            .and_then(calibration::auto_joint_ripple)
+                                            .is_some()
+                                }) {
+                                    run.report.outcome = "insufficient".into();
+                                }
+                                "未测得可确认的平稳性改善，已恢复起始参数"
+                            }
+                            .into();
+                        }
+                    }
+                    if self.servo_tuning != final_config {
+                        self.servo_tuning = final_config;
                         self.servo_tuning_revision += 1;
                         self.bump_generation();
                     }
@@ -2767,6 +3125,16 @@ impl Core {
             .and_then(|s| s.report.as_ref())
             .filter(|r| r.id == id)
             .ok_or_else(|| ApiError::new("calibration_unavailable", "当前没有这份测试结果"))?;
+        let payload = report.tool_payload.unwrap_or_default();
+        if report.side != self.side.as_str()
+            || (payload != self.tool_payload
+                && (payload.mass_kg > 0.0 || self.tool_payload.mass_kg > 0.0))
+        {
+            return Err(ApiError::new(
+                "calibration_unavailable",
+                "机械臂或工具负载已变更，请按当前配置校准",
+            ));
+        }
         let config = report
             .recommended
             .ok_or_else(|| ApiError::new("calibration_unavailable", "本次参数保持原样"))?;
@@ -2805,6 +3173,7 @@ impl Core {
         self.stopping = false;
         self.send_disable();
         self.bus = None;
+        self.replay_terminal = None;
         self.port = None;
         self.feedback = std::array::from_fn(|_| None);
         self.error = None;
@@ -3186,7 +3555,7 @@ impl Core {
     }
     fn reset_derivatives(&mut self) {
         self.invalidate_reference();
-        self.pending_calibration_stop = None;
+        self.pending_stop = None;
         self.velocity = [0.0; 7];
         self.acceleration = [0.0; 7];
         self.jerk = [0.0; 7];
@@ -3297,36 +3666,45 @@ impl Core {
             linear_speed *= scale;
             angular_speed *= scale;
         }
-        let candidate = self
-            .model
-            .as_ref()
-            .ok_or("missing model")?
-            .step(StepInput {
-                planning,
-                reference: self.reference,
-                measured,
-                previous_velocity: self.velocity,
-                target,
-                dt,
-                tcp: self.tcp.ok_or("missing TCP")?,
-                limits: MotionLimits {
-                    joint_velocity,
-                    joint_acceleration: [self.motion_tuning.acceleration; 7],
-                    linear_speed,
-                    angular_speed,
+        let input = StepInput {
+            planning,
+            reference: self.reference,
+            measured,
+            previous_velocity: self.velocity,
+            target,
+            dt,
+            tcp: self.tcp.ok_or("missing TCP")?,
+            limits: MotionLimits {
+                joint_velocity,
+                joint_acceleration: [self.motion_tuning.acceleration; 7],
+                linear_speed,
+                angular_speed,
+            },
+            smoothing: Some(SmoothingState {
+                hold: if stopping {
+                    self.motion.as_ref().and_then(|m| m.finishing)
+                } else {
+                    None
                 },
-                smoothing: Some(SmoothingState {
-                    hold: if stopping {
-                        self.motion.as_ref().and_then(|m| m.finishing)
-                    } else {
-                        None
-                    },
-                    acceleration: self.acceleration,
-                    jerk: [self.motion_tuning.jerk; 7],
-                    path,
-                    stopping,
-                }),
-            })?;
+                acceleration: self.acceleration,
+                jerk: [self.motion_tuning.jerk; 7],
+                path,
+                stopping,
+            }),
+        };
+        let candidate = if !stopping
+            && let Some(motion) = self
+                .motion
+                .as_ref()
+                .filter(|m| m.space == Space::Cartesian && matches!(m.mode, MotionMode::Continuous))
+        {
+            let jog = model.step_jog(input, motion.initial)?;
+            self.jog_singularity_scale =
+                (jog.singularity_scale < 1.0).then_some(jog.singularity_scale);
+            jog.candidate
+        } else {
+            model.step(input)?
+        };
         self.jerk = std::array::from_fn(|i| (candidate.ddq[i] - self.acceleration[i]) / dt);
         self.reference = candidate.q;
         self.velocity = candidate.dq;
@@ -3384,7 +3762,9 @@ impl Core {
     }
     fn advance_motion(&mut self, now: Instant, dt: f64) {
         self.control_seq = self.control_seq.wrapping_add(1);
+        self.sync_jog_recovery(now);
         self.control_at = now;
+        self.jog_singularity_scale = None;
         self.jerk = [0.0; 7];
         self.settle_transitions(now);
         if !self.enabled {
@@ -3422,7 +3802,7 @@ impl Core {
             self.end_motion("cancelled", "input_expired", "连续输入已过期");
         }
         if self.stopping {
-            if !self.settle_calibration_stop(now) {
+            if !self.settle_pending_stop(now) {
                 return;
             }
             if let Err(e) = self.decelerate(measured, dt) {
@@ -3490,7 +3870,7 @@ impl Core {
             0.0
         };
         let smooth = if motion.space == Space::Joint {
-            t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+            trajectory::quintic_progress(t)
         } else {
             t * t * (3.0 - 2.0 * t)
         };
@@ -3648,6 +4028,28 @@ impl Core {
             }
         }
     }
+    fn sync_jog_recovery(&mut self, now: Instant) {
+        if !self
+            .motion
+            .as_ref()
+            .is_some_and(|motion| matches!(motion.mode, MotionMode::Continuous))
+        {
+            return;
+        }
+        if let Some(sent) = self.bus.as_ref().and_then(BusHandle::latest_jog_recovery)
+            && sent.epoch == self.reference_version
+            && sent.completed_at <= now
+            && self
+                .last_jog_recovery
+                .is_none_or(|at| at < sent.completed_at)
+        {
+            // Resume the same TCP path from what the writer actually sent.
+            self.last_jog_recovery = Some(sent.completed_at);
+            self.reference = sent.q;
+            self.velocity = sent.dq;
+            self.acceleration = sent.acceleration;
+        }
+    }
     fn advance_replay(&mut self, measured: [f64; 7], now: Instant) {
         let oldest_feedback = self.oldest_feedback();
         let replay = self.replay.as_mut().unwrap();
@@ -3667,7 +4069,11 @@ impl Core {
             if let Some(feedback) = feedback
                 && let Some(sent) = bus.reference_at(feedback.at).filter(matches_replay)
             {
-                let error = (measured[axis] - sent.q[axis]).abs();
+                let q = bus
+                    .wired_reference_at(feedback.at)
+                    .filter(|wire| wire.completed_at == sent.completed_at)
+                    .map_or(sent.q[axis], |wire| wire.q[axis]);
+                let error = (measured[axis] - q).abs();
                 if error > replay.peak_error.1 {
                     replay.peak_error = (axis, error);
                 }
@@ -3683,14 +4089,40 @@ impl Core {
                 .filter(|sent| sent.at.duration_since(replay.started).as_secs_f64() >= duration)
                 .map(|sent| sent.completed_at);
         }
-        if !replay
+        let Some(terminal_at) = replay
             .terminal_sent_at
-            .is_some_and(|sent| oldest_feedback.is_some_and(|at| at > sent))
-        {
+            .filter(|sent| oldest_feedback.is_some_and(|at| at > *sent))
+        else {
             return;
-        }
+        };
 
         let replay = self.replay.take().unwrap();
+        let elapsed_ms =
+            |at: Instant| at.saturating_duration_since(replay.started).as_secs_f64() * 1000.0;
+        self.replay_terminal = Some(ReplayTerminal {
+            request_id: replay.request_id.clone(),
+            trajectory_id: replay.program.trajectory_id().into(),
+            elapsed_ms: elapsed_ms(now),
+            approach_duration_ms: replay.program.approach_duration() * 1000.0,
+            approach_origin: replay.program.approach_origin(),
+            wire: bus
+                .wired_reference_at(terminal_at)
+                .filter(|wire| {
+                    wire.epoch == self.reference_version && wire.completed_at == terminal_at
+                })
+                .map(|wire| teaching::PlaybackWire {
+                    elapsed_ms: elapsed_ms(wire.completed_at),
+                    q: wire.q,
+                }),
+            feedback: ReplayTerminalFeedback {
+                // The oldest timestamp is newer than the terminal write, so all axes exist.
+                elapsed_ms: self
+                    .feedback
+                    .each_ref()
+                    .map(|axis| elapsed_ms(axis.as_ref().unwrap().at)),
+                q: measured,
+            },
+        });
         self.reset_derivatives();
         self.absolute_hold = true;
         self.bump_generation();
@@ -3782,7 +4214,7 @@ impl Core {
             return Ok(());
         }
 
-        let progress = t * t * t * (10.0 + t * (-15.0 + 6.0 * t));
+        let progress = trajectory::quintic_progress(t);
         let target = path
             .pose(progress)
             .map_err(|e| ApiError::new("kinematics", e))?;
@@ -3846,6 +4278,14 @@ impl Core {
             }
         } else if self.absolute_hold {
             Sampling::Absolute
+        } else if self
+            .motion
+            .as_ref()
+            .is_some_and(|motion| matches!(motion.mode, MotionMode::Continuous))
+        {
+            Sampling::ContinuousJog {
+                limits: self.motion_tuning,
+            }
         } else {
             Sampling::Integrated
         };
@@ -3938,12 +4378,81 @@ impl Core {
             None,
         );
     }
+    fn configure_tool(
+        &mut self,
+        mut tcp: Pose,
+        payload: Option<ToolPayload>,
+        now: Instant,
+    ) -> Result<(), ApiError> {
+        if self.motion.is_some()
+            || (payload.is_some() && (self.replay.is_some() || self.teaching_mode.is_some()))
+            || self.stopping
+            || self.enable_request.is_some()
+        {
+            return Err(ApiError::new("motion_busy", "当前动作尚未结束"));
+        }
+        let norm = tcp.rotation.iter().fold(0.0_f64, |norm, q| norm.hypot(*q));
+        if tcp.translation.iter().any(|q| !q.is_finite()) || !norm.is_finite() || norm == 0.0 {
+            return Err(ApiError::new("invalid_tcp", "TCP 参数无效"));
+        }
+        if let Some(payload) = payload {
+            payload
+                .validate()
+                .map_err(|_| ApiError::new("invalid_tool_payload", "工具质量或质心无效"))?;
+            if payload != self.tool_payload {
+                self.payload_transition = self.enabled.then(|| (now, self.effective_payload(now)));
+                self.tool_payload = payload;
+            }
+        }
+        tcp.rotation.iter_mut().for_each(|q| *q /= norm);
+        self.tcp = Some(tcp);
+        self.bump_generation();
+        Ok(())
+    }
+
+    fn effective_payload(&self, now: Instant) -> ToolPayload {
+        let to = self.tool_payload;
+        let Some((started, from)) = self.payload_transition else {
+            return to;
+        };
+        let t =
+            now.saturating_duration_since(started).as_secs_f64() / default_teaching_transition();
+        if t >= 1.0 {
+            return to;
+        }
+        let blend = trajectory::quintic_progress(t);
+        // Gravity is linear in mass and first moment, not in the CoM itself.
+        let before = from.mass_kg * (1.0 - blend);
+        let after = to.mass_kg * blend;
+        let mass_kg = before + after;
+        if mass_kg == 0.0 {
+            return ToolPayload::default();
+        }
+        ToolPayload {
+            mass_kg,
+            center_of_mass_m: std::array::from_fn(|axis| {
+                (before / mass_kg) * from.center_of_mass_m[axis]
+                    + (after / mass_kg) * to.center_of_mass_m[axis]
+            }),
+        }
+    }
+
     fn desired_setpoints(&self) -> [Setpoint; 7] {
         let servo = self.enabled || self.enable_request.is_some();
         let gravity = if servo {
             self.model
                 .as_ref()
-                .and_then(|model| model.gravity(&self.reference).ok())
+                .and_then(|model| {
+                    let payload = self.effective_payload(self.control_at);
+                    if payload.mass_kg == 0.0 {
+                        model.gravity(&self.reference).ok()
+                    } else {
+                        model
+                            .gravity_with_payload(&self.reference, payload)
+                            .or_else(|_| model.gravity(&self.reference))
+                            .ok()
+                    }
+                })
                 .unwrap_or([0.0; 7])
         } else {
             [0.0; 7]
@@ -4035,7 +4544,7 @@ impl Core {
             }
             value
         });
-        let send_result = if self.pending_calibration_stop.is_some() && self.enabled {
+        let send_result = if self.pending_stop.is_some() && self.enabled {
             Ok(())
         } else {
             bus.publish(heartbeat, self.control_seq, self.outgoing_reference())
@@ -4152,7 +4661,14 @@ impl Core {
         });
         if fresh && oldest > since && (planned.is_none() || (held && !late_writer)) {
             run.feedback_wait = None;
-            run.observed = self.feedback[run.axis()].as_ref().map(|o| o.at);
+            run.observed = std::array::from_fn(|i| {
+                let axis = if run.report.settings.auto_optimize {
+                    i
+                } else {
+                    run.axis()
+                };
+                self.feedback[axis].as_ref().map(|o| o.at)
+            });
             return false;
         }
         if let Some(sent) = sent {
@@ -4574,6 +5090,12 @@ impl Core {
             tcp,
             tcp_transform: self.tcp,
             tcp_configured: self.tcp.is_some(),
+            tool_payload: self.tool_payload,
+            jog_singularity_scale: self
+                .motion
+                .is_some()
+                .then_some(self.jog_singularity_scale)
+                .flatten(),
             feedback_age_ms,
             action: self
                 .calibration
@@ -4645,6 +5167,7 @@ impl Core {
                 .or_else(|| self.calibration_result.clone()),
             calibration_report: self.last_calibration_report.clone(),
             teaching: self.teaching_status(now),
+            replay_terminal: self.replay_terminal.clone(),
             teaching_mode: self.teaching_mode_status(now),
             teaching_recording: self.teaching_recording_status(),
             latest_teaching: self
@@ -4782,6 +5305,7 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::SentReference;
 
     #[test]
     fn calibration_start_is_a_typed_motion_command() {
@@ -6426,6 +6950,12 @@ mod tests {
         teaching_tick(&mut core, &sent, origin + Duration::from_millis(20), q);
         assert!(core.replay.is_none() && core.enabled);
         assert_eq!(core.results.front().unwrap().code, "replayed");
+        let snapshot = core.snapshot(origin + Duration::from_millis(20));
+        assert!(snapshot.teaching.is_none() && snapshot.action.is_none());
+        let terminal = snapshot.replay_terminal.unwrap();
+        assert_eq!(terminal.request_id, "pose");
+        assert_eq!(terminal.feedback.q, q);
+        assert_eq!(terminal.feedback.elapsed_ms, [20.0; 7]);
 
         // A sender fallback has zero actual trajectory velocity. Its abandoned
         // playback's nonzero acceleration must not restart movement on Stop.
@@ -6971,12 +7501,101 @@ mod tests {
     }
     #[test]
     fn planned_stop_waits_for_the_in_flight_hold_before_publishing_its_first_frame() {
+        exercise_stop_during_writer_hold(true);
+    }
+
+    #[test]
+    fn continuous_jog_stop_never_restarts_a_hold_that_was_in_flight() {
+        exercise_stop_during_writer_hold(false);
+    }
+
+    #[test]
+    fn cartesian_jog_resumes_from_new_writer_state_with_the_same_tcp_path() {
+        let start = Instant::now();
+        let (mut core, _dir, sent) = calibration_fixture(start);
+        core.tcp.as_mut().unwrap().translation[2] = 0.10;
+        core.begin(
+            "rotating",
+            Space::Cartesian,
+            3,
+            1,
+            0.1,
+            Frame::Tool,
+            false,
+            0.0,
+            None,
+            0,
+            start,
+        )
+        .unwrap();
+        let path = Core::motion_path(core.motion.as_ref().unwrap()).unwrap();
+        core.control_at = start;
+        let at = start + Duration::from_millis(10);
+        let mut q = core.reference;
+        q[0] += 0.001;
+        let dq = [0.002; 7];
+        let acceleration = [0.02; 7];
+        let receipt = SentReference {
+            q,
+            dq,
+            at,
+            completed_at: at + Duration::from_millis(2),
+            epoch: core.reference_version,
+            generation: core.generation,
+            calibration_phase: None,
+            feedforward_effort: [0.0; 7],
+            fallback_hold: false,
+        };
+        // The writer can publish its completed receipt after a control tick that
+        // started later than completion. The tick clock must not consume it.
+        core.control_at = receipt.completed_at + Duration::from_millis(5);
+        core.sync_jog_recovery(core.control_at);
+        assert_ne!(core.reference, q, "the receipt is not visible yet");
+        sent.test_record_jog_recovery(receipt, acceleration);
+        core.sync_jog_recovery(core.control_at + Duration::from_millis(10));
+        assert_eq!(
+            (core.reference, core.velocity, core.acceleration),
+            (q, dq, acceleration)
+        );
+        assert_eq!(
+            Core::motion_path(core.motion.as_ref().unwrap())
+                .unwrap()
+                .origin,
+            path.origin
+        );
+        core.control_at = receipt.completed_at;
+        core.reference[0] += 0.001;
+        core.sync_jog_recovery(core.control_at + Duration::from_millis(10));
+        assert_ne!(core.reference, q, "a completion is consumed once");
+    }
+
+    fn exercise_stop_during_writer_hold(calibration: bool) {
         let start = Instant::now() - Duration::from_millis(500);
         let (mut core, _dir, _sent) = calibration_fixture(start);
-        let mut target = core.reference;
-        target[0] += 0.2;
-        core.begin_calibration_leg("in-flight", target, 0.2, None, start)
+        if calibration {
+            let mut target = core.reference;
+            target[0] += 0.2;
+            core.begin_calibration_leg("in-flight", target, 0.2, None, start)
+                .unwrap();
+        } else {
+            core.begin(
+                "in-flight",
+                Space::Joint,
+                0,
+                1,
+                0.2,
+                Frame::Base,
+                false,
+                0.0,
+                None,
+                0,
+                start,
+            )
             .unwrap();
+            // The fake port recognizes the stale hold on the wire. Start from
+            // steady motion so the first velocity is larger than a wire tick.
+            core.velocity[0] = 0.03;
+        }
         let (bus, in_flight, release) =
             crate::protocol::paused_hold_bus(core.reference_epoch.clone());
         let published = bus.test_transmit_sink();
@@ -7188,6 +7807,7 @@ mod tests {
             max_friction: Some(0.1),
             speeds: Vec::new(),
             cartesian: None,
+            auto_optimize: false,
         }
     }
     fn joint_calibration_test_ticks(core: &Core, settings: &CalibrationSettings) -> u64 {
@@ -7901,22 +8521,28 @@ mod tests {
             feedforward_effort: [0.0; 7],
             fallback_hold: false,
         };
-        let sent = VecDeque::from([make(90, 93, 1.0), make(100, 103, 2.0)]);
-        assert!(calibration_reference(&sent, origin + Duration::from_millis(92)).is_none());
-        assert_eq!(
-            calibration_reference(&sent, origin + Duration::from_millis(101))
-                .unwrap()
-                .q,
-            [1.0; 7]
+        let (bus, sent) = BusHandle::test_idle_bus();
+        sent.record(Some(make(90, 93, 1.0)));
+        sent.record(Some(make(95, 98, 1.5)));
+        sent.record(Some(make(100, 103, 2.0)));
+        assert!(
+            bus.reference_at(origin + Duration::from_millis(92))
+                .is_none()
         );
         assert_eq!(
-            calibration_reference(&sent, origin + Duration::from_millis(103))
+            bus.reference_at(origin + Duration::from_millis(101))
+                .unwrap()
+                .q,
+            [1.5; 7]
+        );
+        assert_eq!(
+            bus.reference_at(origin + Duration::from_millis(103))
                 .unwrap()
                 .q,
             [2.0; 7]
         );
         assert_eq!(
-            calibration_reference(&sent, origin + Duration::from_millis(154))
+            bus.reference_at(origin + Duration::from_millis(154))
                 .unwrap()
                 .q,
             [2.0; 7]
@@ -8655,6 +9281,565 @@ mod tests {
         assert!(core.journal.shutdown(Duration::from_secs(5)));
     }
     #[test]
+    fn auto_calibration_confirms_on_fresh_passes_and_stop_can_veto_the_final_handoff() {
+        for stop_at_handoff in [false, true] {
+            let origin = Instant::now();
+            let (mut core, _directory, sent) = calibration_fixture(origin);
+            let baseline = core.servo_tuning;
+            let original_motion = core.motion_tuning;
+            let settings = CalibrationSettings {
+                auto_optimize: true,
+                max_friction: Some(0.0),
+                excursion: 0.07,
+                speeds: vec![0.025],
+                ..calibration_settings()
+            };
+            calibration_request(
+                &mut core,
+                "automatic",
+                Operation::CalibrateStart { settings },
+                origin,
+            );
+            // Force each trial's reservoir to fill, including the final retest.
+            let run = core.calibration.as_mut().unwrap();
+            run.points = calibration::Recording::new(run.max_trials * 2, run.max_trials);
+            let mut stopped = false;
+            for tick in 1..20_000 {
+                let now = origin + Duration::from_millis(tick * 10);
+                if stop_at_handoff
+                    && core
+                        .calibration
+                        .as_ref()
+                        .is_some_and(|r| matches!(r.step, CalibrationStep::Restore))
+                {
+                    assert!(
+                        core.calibration
+                            .as_ref()
+                            .unwrap()
+                            .report
+                            .recommended
+                            .is_none()
+                    );
+                    calibration_request(&mut core, "stop-at-handoff", Operation::Stop, now);
+                    stopped = true;
+                }
+                // Simulated plant oscillates with the initial Kd, independent of trial
+                // labels. Reducing only Kd removes that disturbance on both passes.
+                let jitter = core.servo_tuning.joints[1].kd == baseline.joints[1].kd;
+                calibration_tick(&mut core, &sent, now, origin, jitter);
+                if core.calibration.is_none() {
+                    break;
+                }
+            }
+            assert!(core.calibration.is_none());
+            let report = core.last_calibration_report.as_ref().unwrap();
+            assert_eq!(report.choices.len(), 1, "{:?}", report.trials);
+            let chosen = &report.choices[0];
+            assert_eq!(
+                report.trials[chosen.candidate_index].phase,
+                "candidate_lower_kd"
+            );
+            assert_eq!(
+                report
+                    .trials
+                    .iter()
+                    .filter(|t| t.phase == "baseline")
+                    .count(),
+                1
+            );
+            let last = report.trials.last().unwrap();
+            assert_eq!(last.phase, "baseline_check");
+            assert_eq!(report.trials[last.index - 1].phase, "after");
+            assert_eq!(last.config, baseline);
+            assert_eq!(
+                report.trials[last.index - 1].config,
+                report.trials[chosen.candidate_index].config
+            );
+            assert_eq!(report.curves.last().unwrap().trial, last.index);
+            assert!(report.captured_samples > report.curves.len());
+            assert_eq!(report.curves.len(), report.trials.len() * 2);
+            assert_eq!(core.motion_tuning, original_motion);
+            assert_eq!(stopped, stop_at_handoff);
+            if stop_at_handoff {
+                assert_eq!(report.outcome, "cancelled");
+                assert!(report.recommended.is_none() && report.improvement.is_none());
+                assert_eq!(core.servo_tuning, baseline);
+            } else {
+                assert_eq!(report.outcome, "improved", "{}", report.message);
+                assert_eq!(chosen.after_index, Some(last.index - 1));
+                assert_eq!(report.recommended, Some(core.servo_tuning));
+                assert_eq!(report.trials[last.index - 1].config, core.servo_tuning);
+                assert!(core.servo_tuning.joints[1].kd < baseline.joints[1].kd);
+                core.disconnect();
+                assert_eq!(core.servo_tuning, ServoTuning::default());
+            }
+        }
+    }
+
+    fn auto_test_metrics(ripple: f64) -> calibration::Metrics {
+        use calibration::{Metrics, RippleBand, Smoothness};
+        Metrics {
+            windows: 12,
+            valid_ms: 1200,
+            velocity_rms: 0.02,
+            tracking_rms: 0.001,
+            tracking_repeatability: None,
+            motion: None,
+            tracking_peak: 0.002,
+            other_peak: 0.0,
+            smoothness: Some(Smoothness {
+                windows: 10,
+                ripple_rms: ripple,
+                bands: [-0.02, 0.02]
+                    .map(|speed| RippleBand {
+                        reference_velocity: speed,
+                        measured_velocity: speed,
+                        ripple_rms: ripple,
+                        windows: 5,
+                    })
+                    .into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn cartesian_holding_axis_checks_position_with_baseline_repeatability() {
+        let mut before: [Option<calibration::Metrics>; 7] = std::array::from_fn(|_| None);
+        before[0] = Some(auto_test_metrics(0.012));
+        let mut hold = auto_test_metrics(0.0);
+        hold.smoothness = None;
+        hold.tracking_rms = 0.002;
+        hold.tracking_repeatability = Some(0.0003);
+        before[6] = Some(hold);
+        let mut after = before.clone();
+        after[0] = Some(auto_test_metrics(0.010));
+        // A noisy retest cannot give itself a larger position allowance.
+        after[6].as_mut().unwrap().tracking_repeatability = Some(0.025);
+        after[6].as_mut().unwrap().tracking_rms = 0.0022;
+        assert!(Core::cartesian_retest_ok(&before, &after, [None; 7]));
+        after[6].as_mut().unwrap().tracking_rms = 0.020;
+        assert!(!Core::cartesian_retest_ok(&before, &after, [None; 7]));
+
+        let mut joint_repeat = [None; 7];
+        joint_repeat[6] = Some(0.0005);
+        after[6].as_mut().unwrap().tracking_rms = 0.00245;
+        assert!(Core::cartesian_retest_ok(&before, &after, joint_repeat));
+        after[6].as_mut().unwrap().tracking_rms = 0.00265;
+        assert!(!Core::cartesian_retest_ok(&before, &after, joint_repeat));
+        after[6] = None;
+        assert!(!Core::cartesian_retest_ok(&before, &after, joint_repeat));
+        before[6] = None;
+        assert!(!Core::cartesian_retest_ok(&before, &after, joint_repeat));
+        assert!(Core::cartesian_retest_ok(&before, &after, [None; 7]));
+    }
+
+    #[test]
+    fn cartesian_retest_rejects_peak_error_or_effort_regression() {
+        let mut before = std::array::from_fn::<_, 7, _>(|_| None);
+        let mut measurement = auto_test_metrics(0.012);
+        measurement.motion = Some(calibration::MotionDiagnostics {
+            source: "test_feedback".into(),
+            samples: 12,
+            start: None,
+            reversal: None,
+            pursuit_peak: None,
+            peak_effort: Some(2.0),
+            hold: None,
+        });
+        before[5] = Some(measurement);
+        let mut after = before.clone();
+        after[5].as_mut().unwrap().smoothness = auto_test_metrics(0.010).smoothness;
+        assert!(Core::cartesian_retest_ok(&before, &after, [None; 7]));
+        after[5].as_mut().unwrap().tracking_peak = 0.020;
+        assert!(!Core::cartesian_retest_ok(&before, &after, [None; 7]));
+        let measurement = after[5].as_mut().unwrap();
+        measurement.tracking_peak = 0.002;
+        measurement.motion.as_mut().unwrap().peak_effort = Some(8.0);
+        assert!(!Core::cartesian_retest_ok(&before, &after, [None; 7]));
+    }
+
+    #[test]
+    fn cartesian_retest_compares_positions_even_when_an_incidental_speed_band_is_unmatched() {
+        let mut before: [Option<calibration::Metrics>; 7] = std::array::from_fn(|_| None);
+        before[0] = Some(auto_test_metrics(0.012));
+        let mut sparse = auto_test_metrics(0.0001);
+        let smooth = sparse.smoothness.as_mut().unwrap();
+        smooth.bands = vec![calibration::RippleBand {
+            reference_velocity: 0.0002,
+            measured_velocity: 0.0001,
+            ripple_rms: 0.0001,
+            windows: 1,
+        }];
+        smooth.windows = 1;
+        before[5] = Some(sparse);
+        let mut after = before.clone();
+        after[0] = Some(auto_test_metrics(0.010));
+        after[5].as_mut().unwrap().smoothness = None;
+        let mut joint_repeat = [None; 7];
+        joint_repeat[0] = Some(0.0);
+        assert!(Core::cartesian_retest_ok(&before, &after, joint_repeat));
+        after[5].as_mut().unwrap().tracking_rms = 0.02;
+        assert!(!Core::cartesian_retest_ok(&before, &after, joint_repeat));
+        after[5].as_mut().unwrap().tracking_rms = 0.001;
+        after[0].as_mut().unwrap().smoothness = None;
+        // Give J2 a matched speed band: loss of motion on the modified J1 must
+        // still veto adoption even though the overall path has comparable evidence.
+        before[1] = Some(auto_test_metrics(0.012));
+        after[1] = Some(auto_test_metrics(0.010));
+        assert!(!Core::cartesian_retest_ok(&before, &after, joint_repeat));
+    }
+
+    #[test]
+    fn one_way_joint_baseline_cannot_take_the_motion_candidate_budget() {
+        let origin = Instant::now();
+        let (mut core, _dir, _sent) = calibration_fixture(origin);
+        core.begin_calibration(
+            "rank",
+            CalibrationSettings {
+                auto_optimize: true,
+                ..Default::default()
+            },
+            origin,
+        )
+        .unwrap();
+        let run = core.calibration.as_mut().unwrap();
+        for (axis, ripple) in [(1, 0.01), (5, 0.03)] {
+            let mut metrics = auto_test_metrics(ripple);
+            if axis == 5 {
+                let smooth = metrics.smoothness.as_mut().unwrap();
+                smooth.bands.truncate(1);
+                smooth.windows = smooth.bands[0].windows;
+            }
+            run.report.trials.push(Trial {
+                index: run.report.trials.len(),
+                axis: Some(axis),
+                space: "joint".into(),
+                phase: "baseline".into(),
+                config: run.report.baseline,
+                metrics: Some(metrics),
+                metrics_by_joint: None,
+            });
+        }
+        let first = run.queue.len();
+        Core::add_auto_candidates(run);
+        let candidates = &run.queue[first..];
+        assert!(candidates.iter().any(|p| p.phase == "candidate_lower_kd"));
+        assert!(candidates.iter().all(|p| p.axis == 1));
+    }
+
+    #[test]
+    fn auto_planner_retests_the_feasible_candidate_if_the_smoothest_loses_tracking() {
+        let origin = Instant::now();
+        let (mut core, _dir, _sent) = calibration_fixture(origin);
+        core.begin_calibration(
+            "feasible",
+            CalibrationSettings {
+                auto_optimize: true,
+                ..calibration_settings()
+            },
+            origin,
+        )
+        .unwrap();
+        let run = core.calibration.as_mut().unwrap();
+        run.report.trials.push(Trial {
+            index: 0,
+            axis: Some(1),
+            space: "joint".into(),
+            phase: "baseline".into(),
+            config: run.report.baseline,
+            metrics: Some(auto_test_metrics(0.01)),
+            metrics_by_joint: None,
+        });
+        Core::add_auto_candidates(run);
+        for (index, plan) in run.queue.iter().enumerate().skip(1) {
+            let mut metrics = auto_test_metrics(0.01);
+            match plan.phase.as_str() {
+                "candidate_lower_kd" => {
+                    metrics = auto_test_metrics(0.001);
+                    metrics.tracking_rms = 0.02;
+                    metrics.tracking_peak = 0.025;
+                }
+                "candidate_lower_velocity_ff" => {
+                    metrics = auto_test_metrics(0.004);
+                    metrics.velocity_rms *= 0.8;
+                    metrics.tracking_rms *= 0.8;
+                }
+                _ => {}
+            }
+            run.report.trials.push(Trial {
+                index,
+                axis: Some(1),
+                space: "joint".into(),
+                phase: plan.phase.clone(),
+                config: plan.config,
+                metrics: Some(metrics),
+                metrics_by_joint: None,
+            });
+        }
+        run.trial = run.queue.len();
+        Core::extend_calibration_plan(run);
+        let [choice] = run.report.choices.as_slice() else {
+            panic!("expected one feasible winner");
+        };
+        let winner = &run.report.trials[choice.candidate_index];
+        assert_eq!(winner.phase, "candidate_lower_velocity_ff");
+        let retest = &run.queue[run.trial..];
+        assert_eq!(retest.len(), 2);
+        assert_eq!(
+            (retest[1].phase.as_str(), retest[1].config),
+            ("baseline_check", run.report.baseline)
+        );
+        assert_eq!(
+            (retest[0].phase.as_str(), retest[0].config),
+            ("after", winner.config)
+        );
+    }
+
+    #[test]
+    fn auto_confirmation_needs_every_changed_joint_and_a_comparable_cartesian_pass() {
+        let origin = Instant::now();
+        let (mut core, _dir, _sent) = calibration_fixture(origin);
+        core.servo_tuning.friction_enabled = true;
+        core.servo_tuning.joints[5].coulomb = 0.05;
+        core.begin_calibration(
+            "combinations",
+            CalibrationSettings {
+                auto_optimize: true,
+                ..CalibrationSettings::default()
+            },
+            origin,
+        )
+        .unwrap();
+        let run = core.calibration.as_mut().unwrap();
+        let baseline = run.report.baseline;
+        let mut proposed = baseline;
+        proposed.joints[1].kd *= 0.8;
+        proposed.joints[5].max_friction = 0.0;
+        run.proposed = Some(proposed);
+        for (axis, phase) in [(1, "candidate_lower_kd"), (5, "candidate_no_friction")] {
+            let first = run.report.trials.len();
+            let mut single = baseline;
+            single.joints[axis] = proposed.joints[axis];
+            for (phase, config, ripple) in [
+                ("baseline", baseline, if axis == 1 { 0.012 } else { 0.010 }),
+                (phase, single, 0.003),
+                ("baseline_check", baseline, 0.009),
+                ("after", proposed, 0.003),
+            ] {
+                run.report.trials.push(Trial {
+                    index: run.report.trials.len(),
+                    axis: Some(axis),
+                    phase: phase.into(),
+                    config,
+                    metrics: Some(auto_test_metrics(ripple)),
+                    space: "joint".into(),
+                    metrics_by_joint: None,
+                });
+            }
+            run.report.choices.push(Choice {
+                axis,
+                baseline_index: first,
+                candidate_index: first + 1,
+                after_index: None,
+                velocity_change: 0.0,
+                tracking_change: 0.0,
+            });
+        }
+        // No identification result: friction can still be disabled on J6, but
+        // only the rougher of the measured axes may explore Kd/velocity FF.
+        let first_candidate = run.queue.len();
+        Core::add_auto_candidates(run);
+        let plans = &run.queue[first_candidate..];
+        assert!(
+            plans
+                .iter()
+                .any(|p| p.phase == "candidate_lower_kd" && p.axis == 1)
+        );
+        assert!(
+            plans
+                .iter()
+                .any(|p| p.phase == "candidate_no_friction" && p.axis == 5)
+        );
+        assert!(
+            plans
+                .iter()
+                .all(|p| p.axis == 1 || p.phase == "candidate_no_friction")
+        );
+        for (phase, config, ripple) in [
+            ("cartesian_before", baseline, 0.01),
+            ("cartesian_after", proposed, 0.007),
+        ] {
+            let mut channels = vec![None; 7]; // no evidence from the stationary, unmodified axes
+            for i in [0, 1, 5] {
+                channels[i] = Some(auto_test_metrics(ripple));
+            }
+            run.report.trials.push(Trial {
+                index: run.report.trials.len(),
+                axis: None,
+                phase: phase.into(),
+                config,
+                metrics: None,
+                space: "cartesian".into(),
+                metrics_by_joint: Some(channels),
+            });
+        }
+        assert!(Core::confirm_auto_calibration(run).is_some());
+        let last = run.report.trials.len() - 1;
+        // Smooth motion with a sustained offset must fail, whether the motion
+        // comes from a modified joint or an unmodified joint coupled through the arm.
+        for axis in [5, 0] {
+            run.report.trials[last - 1]
+                .metrics_by_joint
+                .as_mut()
+                .unwrap()[axis]
+                .as_mut()
+                .unwrap()
+                .tracking_rms = 0.002;
+            let biased = run.report.trials[last].metrics_by_joint.as_mut().unwrap()[axis]
+                .as_mut()
+                .unwrap();
+            biased.tracking_rms = 0.020;
+            biased.tracking_peak = 0.022;
+            assert!(
+                Core::confirm_auto_calibration(run).is_none(),
+                "J{} lost Cartesian tracking",
+                axis + 1
+            );
+            let restored = run.report.trials[last].metrics_by_joint.as_mut().unwrap()[axis]
+                .as_mut()
+                .unwrap();
+            restored.tracking_rms = 0.002;
+            restored.tracking_peak = 0.002;
+            assert!(Core::confirm_auto_calibration(run).is_some());
+        }
+        run.report.trials[last].metrics_by_joint.as_mut().unwrap()[5] =
+            Some(auto_test_metrics(0.011));
+        assert!(
+            Core::confirm_auto_calibration(run).is_none(),
+            "J6 regressed despite a better overall sum"
+        );
+        run.report.trials[last].metrics_by_joint.as_mut().unwrap()[5] =
+            Some(auto_test_metrics(0.007));
+        run.report.trials[last].metrics_by_joint.as_mut().unwrap()[0] =
+            Some(auto_test_metrics(0.05));
+        assert!(
+            Core::confirm_auto_calibration(run).is_none(),
+            "overall Cartesian response regressed"
+        );
+        run.report.trials[last].metrics_by_joint.as_mut().unwrap()[0] =
+            Some(auto_test_metrics(0.007));
+        run.report.trials[7].metrics = Some(auto_test_metrics(0.0085));
+        assert!(
+            Core::confirm_auto_calibration(run).is_none(),
+            "J6 gain was smaller than its baseline repeat difference"
+        );
+        run.report.trials[7].metrics = None;
+        assert!(Core::confirm_auto_calibration(run).is_none());
+        run.step = CalibrationStep::Restore;
+        core.servo_tuning = proposed;
+        core.advance_calibration(origin);
+        assert_eq!(core.servo_tuning, baseline);
+        assert!(
+            core.last_calibration_report
+                .as_ref()
+                .unwrap()
+                .recommended
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn auto_calibration_pairs_each_joint_at_its_own_receipt_and_breaks_incomplete_windows() {
+        let origin = Instant::now();
+        let (mut core, _directory, sent) = calibration_fixture(origin);
+        core.begin_calibration(
+            "receipts",
+            CalibrationSettings {
+                auto_optimize: true,
+                ..calibration_settings()
+            },
+            origin,
+        )
+        .unwrap();
+        core.advance_calibration(origin); // configure
+        core.advance_calibration(origin); // start leg
+        let center = core.reference;
+        let wire_position = |tick: u64, axis: usize| center[axis] + tick as f64 * 0.0001;
+        // Start with 200 ms of fresh feedback but no successful send.
+        sent.record(None);
+        for tick in 1..=60 {
+            let now = origin + Duration::from_millis(tick * 10);
+            if tick > 20 {
+                sent.record(Some(SentReference {
+                    at: now,
+                    completed_at: now,
+                    generation: core.generation,
+                    epoch: core.reference_version,
+                    q: std::array::from_fn(|axis| wire_position(tick, axis)),
+                    dq: [0.01; 7],
+                    calibration_phase: None,
+                    feedforward_effort: [0.0; 7],
+                    fallback_hold: false,
+                }));
+            }
+            for axis in 0..7 {
+                // J7 delivers half as often and one period late.
+                if axis == 6 && tick % 2 != 0 {
+                    continue;
+                }
+                let received = if axis == 6 { tick - 1 } else { tick };
+                let mut frame = core.feedback[axis].as_ref().unwrap().value.clone();
+                frame.q = wire_position(received, axis);
+                core.accept_feedback(frame, origin + Duration::from_millis(received * 10));
+            }
+            core.advance_calibration(now);
+            let run = core.calibration.as_ref().unwrap();
+            if tick == 20 {
+                assert!(run.collectors.iter().all(|c| c.finish().is_none()));
+            }
+            if tick >= 22 {
+                let last = if tick % 2 == 0 { tick - 1 } else { tick - 2 };
+                assert_eq!(
+                    run.observed[6],
+                    Some(origin + Duration::from_millis(last * 10))
+                );
+            }
+        }
+        let run = core.calibration.as_ref().unwrap();
+        assert_eq!(run.collectors[6].finish().unwrap().tracking_peak, 0.0);
+        assert_eq!(run.collectors[1].finish().unwrap().tracking_peak, 0.0);
+        // Finish the leg with a partial window then start the next one. The first
+        // point on the new leg cannot complete a window spanning the boundary.
+        let windows = run.collectors[6].finish().unwrap().windows;
+        core.motion = None;
+        let next = origin + Duration::from_millis(610);
+        core.advance_calibration(next);
+        core.advance_calibration(next);
+        let at = next + Duration::from_millis(100);
+        let mut frame = core.feedback[6].as_ref().unwrap().value.clone();
+        frame.q = center[6];
+        core.accept_feedback(frame, at);
+        sent.record(Some(SentReference {
+            at,
+            completed_at: at,
+            generation: core.generation,
+            epoch: core.reference_version,
+            q: center,
+            dq: [0.0; 7],
+            calibration_phase: None,
+            feedforward_effort: [0.0; 7],
+            fallback_hold: false,
+        }));
+        core.advance_calibration(at);
+        assert_eq!(
+            core.calibration.as_ref().unwrap().collectors[6]
+                .finish()
+                .unwrap()
+                .windows,
+            windows
+        );
+    }
+    #[test]
     fn calibration_repeats_candidate_then_restores_and_requires_explicit_apply() {
         let origin = Instant::now();
         let (mut core, _dir, sent) = calibration_fixture(origin);
@@ -9131,6 +10316,7 @@ mod tests {
                                 max_friction: Some(0.1),
                                 speeds: Vec::new(),
                                 cartesian: None,
+                                auto_optimize: false,
                             },
                         },
                         origin,
@@ -10568,6 +11754,100 @@ mod tests {
         assert_eq!(core.results.front().unwrap().code, "stale_context");
     }
     #[test]
+    fn tool_load_blends_gravity_without_reanchoring_tcp_or_the_joint_hold() {
+        let now = Instant::now();
+        let (mut core, _directory, _) = calibration_fixture(now);
+        core.control_at = now;
+        let held = core.reference;
+        let mut tcp = core.tcp.unwrap();
+        tcp.translation[2] += 0.08;
+        let payload = ToolPayload {
+            mass_kg: 0.4,
+            center_of_mass_m: [0.06, -0.02, 0.11],
+        };
+        let bare = core.desired_setpoints().map(|joint| joint.tau);
+        let target = core
+            .model
+            .as_ref()
+            .unwrap()
+            .gravity_with_payload(&held, payload)
+            .unwrap();
+
+        core.apply(
+            "tool",
+            Operation::ConfigureTool {
+                tcp,
+                tool_payload: payload,
+            },
+            now,
+            now,
+        )
+        .unwrap();
+        assert_eq!(core.snapshot(now).tool_payload, payload);
+        assert_eq!(core.tcp, Some(tcp));
+        assert_eq!(core.reference, held);
+        assert_eq!(core.desired_setpoints().map(|joint| joint.tau), bare);
+
+        let middle = now + Duration::from_secs_f64(default_teaching_transition() * 0.5);
+        core.control_at = middle;
+        let halfway = core.desired_setpoints().map(|joint| joint.tau);
+        for i in 0..7 {
+            assert!((halfway[i] - 0.5 * (bare[i] + target[i])).abs() < 1e-11);
+        }
+        let replacement = ToolPayload {
+            mass_kg: 0.25,
+            center_of_mass_m: [-0.04, 0.0, 0.03],
+        };
+        core.apply(
+            "tool2",
+            Operation::ConfigureTool {
+                tcp,
+                tool_payload: replacement,
+            },
+            middle,
+            middle,
+        )
+        .unwrap();
+        assert_eq!(core.desired_setpoints().map(|joint| joint.tau), halfway);
+        core.control_at = middle + Duration::from_secs_f64(default_teaching_transition());
+        assert_eq!(
+            core.desired_setpoints().map(|joint| joint.tau),
+            core.model
+                .as_ref()
+                .unwrap()
+                .gravity_with_payload(&held, replacement)
+                .unwrap()
+        );
+        core.apply(
+            "tcp-only",
+            Operation::ConfigureTcp {
+                tcp: Pose::identity(),
+            },
+            core.control_at,
+            core.control_at,
+        )
+        .unwrap();
+        assert_eq!(core.tool_payload, replacement);
+        let err = core
+            .apply(
+                "invalid",
+                Operation::ConfigureTool {
+                    tcp,
+                    tool_payload: ToolPayload {
+                        mass_kg: -0.1,
+                        ..ToolPayload::default()
+                    },
+                },
+                core.control_at,
+                core.control_at,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_tool_payload");
+        assert_eq!(core.tcp, Some(Pose::identity()));
+        assert_eq!(core.tool_payload, replacement);
+    }
+
+    #[test]
     fn offline_tcp_configuration_does_not_fabricate_device_feedback() {
         let (mut core, _directory) = core();
         let now = Instant::now();
@@ -10834,7 +12114,7 @@ mod tests {
             run.leg = leg_index;
             run.step = CalibrationStep::Moving;
             run.started = origin;
-            run.observed = None;
+            run.observed = [None; 7];
         }
         core.begin_calibration_leg(
             "local-recorded-j6-leg",

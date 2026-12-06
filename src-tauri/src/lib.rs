@@ -13,8 +13,12 @@ mod send_replay;
 mod server;
 mod teaching;
 mod trace;
+
+pub use trace::TraceRecording;
 mod trajectory;
 mod tuning;
+#[cfg(test)]
+mod unitree_parity;
 
 use std::sync::{
     Arc, Mutex,

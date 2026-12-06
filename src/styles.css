@@ -1173,7 +1173,21 @@ pre {
   width: 60px;
 }
 .trace-col-download {
-  width: 100px;
+  width: 146px;
+}
+.trace-analysis-table {
+  width: 100%;
+  min-width: 580px;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+.trace-analysis-table :is(th, td) {
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--color-rule);
+  text-align: right;
+}
+.trace-analysis-table :is(th, td):first-child {
+  text-align: left;
 }
 .trace-table :is(th, td) {
   padding: 8px 6px;
@@ -4242,6 +4256,10 @@ summary:focus-visible {
 .teaching-chart [data-series="command"] {
   color: var(--color-focus);
   stroke: var(--color-focus);
+}
+.teaching-chart [data-series="wire"] {
+  color: var(--color-warning);
+  stroke: var(--color-warning);
 }
 .teaching-chart [data-series="feedback"] {
   color: var(--color-success);

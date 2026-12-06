@@ -5,8 +5,9 @@
 use crate::{
     calibration_path::PlaybackPhase,
     journal::{Journal, TraceData},
-    reference::{Previous, Reference, SampleStatus, Sampling, Timing},
-    trace::ServoSample,
+    reference::{Previous, Reference, Sample, SampleStatus, Sampling, Timing},
+    trace::{ServoSample, TransmitReference, TransmitSegment},
+    trajectory::{MotionTuning, VelocityWindow, velocity_window},
 };
 use crossbeam_channel::{Receiver as EventReceiver, Sender, bounded, unbounded};
 use serde::{Deserialize, Serialize};
@@ -491,6 +492,57 @@ pub struct Bus {
     budget: Duration,
     stats: BusStats,
     incomplete_write: bool,
+    trace_clock: Option<Arc<TraceWriteClock>>,
+}
+
+// A single writer publishes completed batches before the final turnaround gap.
+// The reader samples this clock after the driver read and before frame decoding.
+struct TraceWriteClock {
+    completed: Mutex<VecDeque<Instant>>,
+}
+
+impl TraceWriteClock {
+    fn new() -> Self {
+        Self {
+            completed: Mutex::new(VecDeque::with_capacity(32)),
+        }
+    }
+
+    fn complete(&self) -> Instant {
+        let mut recent = self.completed.lock().unwrap();
+        let at = Instant::now();
+        if recent.len() == recent.capacity() {
+            recent.pop_front();
+        }
+        recent.push_back(at);
+        at
+    }
+
+    fn clear(&self) {
+        self.completed.lock().unwrap().clear();
+    }
+
+    fn completed_at(&self, received_at: Instant) -> Option<Instant> {
+        self.completed
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|&&at| at <= received_at)
+            .copied()
+    }
+}
+
+#[derive(Debug)]
+struct CompletedWrite {
+    at: Instant,
+    q_wire: Option<[f64; 7]>,
+}
+
+struct ReadChunk {
+    frames: Vec<Feedback>,
+    at: Instant,
+    transmit_completed_at: Option<Instant>,
 }
 
 impl Bus {
@@ -523,6 +575,7 @@ impl Bus {
             budget,
             stats: BusStats::default(),
             incomplete_write: false,
+            trace_clock: None,
         })
     }
 
@@ -625,14 +678,23 @@ impl Bus {
     /// be called from a dedicated I/O thread while another path drains frames.
     #[cfg(test)]
     pub fn write_all(&mut self, setpoints: &[Setpoint; 7]) -> Result<(), String> {
-        self.write_all_recorded(setpoints, None)
+        self.write_all_recorded(setpoints, None).map(|_| ())
     }
 
     fn write_all_recorded(
         &mut self,
         setpoints: &[Setpoint; 7],
         recording: Option<(&Journal, Instant, TransmitMetadata)>,
-    ) -> Result<(), String> {
+    ) -> Result<CompletedWrite, String> {
+        self.write_all_observed(setpoints, recording, |_| {})
+    }
+
+    fn write_all_observed(
+        &mut self,
+        setpoints: &[Setpoint; 7],
+        recording: Option<(&Journal, Instant, TransmitMetadata)>,
+        observed: impl FnOnce(&CompletedWrite),
+    ) -> Result<CompletedWrite, String> {
         if self.incomplete_write {
             return Err("previous command was partially written; reconnect serial port".into());
         }
@@ -646,46 +708,89 @@ impl Bus {
             // spent after a completed packet cannot prove a transport failure.
             let deadline = Instant::now() + self.budget;
             self.write_packet(packet, deadline).map_err(|error| {
+                if let Some(clock) = &self.trace_clock {
+                    clock.clear();
+                }
                 format!(
                     "serial batch J{} after {} us: {error}",
                     joint + 1,
                     started.elapsed().as_micros()
                 )
             })?;
-            // The official SDK keeps this gap after every packet, including
-            // the last one, before the adapter turns around to receive.
-            std::thread::sleep(Duration::from_micros(200));
+            if joint + 1 < packets.len() {
+                std::thread::sleep(Duration::from_micros(200));
+            }
         }
-        if let Some((journal, started, metadata)) = recording {
+        let completed_at = self
+            .trace_clock
+            .as_deref()
+            .map_or_else(Instant::now, TraceWriteClock::complete);
+        let servo = setpoints.iter().all(|s| s.mode == DriveMode::Servo);
+        let wire = (recording.is_some() || servo).then(|| {
+            std::array::from_fn(|i| {
+                let packet = &packets[i];
+                self.calibration[i].feedback_motion(decode_motion(
+                    packet[2] & 0x0f,
+                    i16::from_le_bytes(packet[4..6].try_into().unwrap()),
+                    i16::from_le_bytes(packet[6..8].try_into().unwrap()),
+                    i32::from_le_bytes(packet[8..12].try_into().unwrap()),
+                ))
+            })
+        });
+        let completion = CompletedWrite {
+            at: completed_at,
+            q_wire: wire.filter(|_| servo).map(|values| values.map(|v| v[0])),
+        };
+        observed(&completion);
+        // The SDK keeps this gap after the final packet for adapter turnaround.
+        std::thread::sleep(Duration::from_micros(200).saturating_sub(completed_at.elapsed()));
+        if let Some((journal, sampled_at, metadata)) = recording {
             sample_transmit(
                 journal,
-                started,
+                sampled_at,
                 setpoints,
                 metadata,
                 &packets,
-                &self.calibration,
+                wire.unwrap(),
+                completed_at,
             );
         }
-        Ok(())
+        Ok(completion)
+    }
+
+    #[cfg(test)]
+    pub fn read_available(&mut self) -> Result<Vec<Feedback>, String> {
+        self.read_chunk()
+            .map(|chunk| chunk.map_or_else(Vec::new, |chunk| chunk.frames))
     }
 
     /// Reads at most one driver chunk. A read timeout or a partial frame is
     /// not an error; the persistent receiver keeps partial bytes for later.
-    pub fn read_available(&mut self) -> Result<Vec<Feedback>, String> {
+    fn read_chunk(&mut self) -> Result<Option<ReadChunk>, String> {
         let mut bytes = [0u8; 512];
         match self.port.read(&mut bytes) {
             Ok(0) => Err("serial read returned zero (device closed)".into()),
             Ok(n) => {
+                let at = Instant::now();
+                let transmit_completed_at = self
+                    .trace_clock
+                    .as_ref()
+                    .and_then(|clock| clock.completed_at(at));
                 let frames = self.receiver.feed(&bytes[..n], &mut self.stats);
-                Ok(frames
+                let frames = frames
                     .into_iter()
                     .filter_map(|frame| {
                         let id = frame.id as usize;
                         (id < 7).then(|| self.calibration[id].feedback(frame))
                     })
-                    .collect())
+                    .collect();
+                Ok(Some(ReadChunk {
+                    frames,
+                    at,
+                    transmit_completed_at,
+                }))
             }
-            Err(e) if transient(&e) => Ok(Vec::new()),
+            Err(e) if transient(&e) => Ok(None),
             Err(e) => Err(format!("serial read: {e}")),
         }
     }
@@ -752,12 +857,17 @@ impl ReceivedFeedback {
     fn capture(value: Feedback, sent: &SentWrites, now: impl FnOnce() -> Instant) -> Self {
         let axis = usize::from(value.id);
         let receipt = (value.error != 0 && axis < 7).then(|| sent.0.lock().unwrap());
-        // Timestamp while the fault frame's receipt is pinned against replacement.
         let at = now();
         let fault_command = receipt
             .as_deref()
-            .and_then(|writes| writes.back())
-            .filter(|s| s.completed_at <= at)
+            .and_then(|history| {
+                history
+                    .writes
+                    .iter()
+                    .rev()
+                    .map(|entry| &entry.reference)
+                    .find(|s| s.completed_at <= at)
+            })
             .map(|s| (s.q[axis], s.feedforward_effort[axis]));
         Self {
             value,
@@ -842,6 +952,7 @@ struct Prepared {
     enable_epoch: u64,
     hold_scale: [f64; 7],
     calibration: Option<(u64, PlaybackPhase)>,
+    jog_recovery: Option<JogRecovery>,
     values: [Setpoint; 7],
     timing: Option<Timing>,
     rejection: Option<SampleStatus>,
@@ -855,6 +966,7 @@ impl Prepared {
             enable_epoch: self.enable_epoch,
             hold_scale: self.hold_scale,
             calibration: self.calibration,
+            jog_recovery: self.jog_recovery,
             at,
             values: self.values,
             motion_velocity: self.motion_velocity,
@@ -867,6 +979,7 @@ impl Prepared {
             enable_epoch: 0,
             hold_scale: [1.0; 7],
             calibration: None,
+            jog_recovery: None,
             values,
             timing: None,
             rejection: None,
@@ -882,10 +995,124 @@ struct Committed {
     enable_epoch: u64,
     hold_scale: [f64; 7],
     calibration: Option<(u64, PlaybackPhase)>,
+    jog_recovery: Option<JogRecovery>,
     at: Instant,
     values: [Setpoint; 7],
     motion_velocity: [f64; 7],
     gravity: [f64; 7],
+}
+
+#[derive(Clone, Copy)]
+struct JogRecovery {
+    epoch: u64,
+    acceleration: [f64; 7],
+    #[cfg(test)]
+    tangent_residual_rad_s: f64,
+    active: bool,
+}
+
+impl JogRecovery {
+    fn receipt(self, sent: SentReference) -> JogRecoveryReceipt {
+        JogRecoveryReceipt {
+            #[cfg(test)]
+            at: sent.at,
+            completed_at: sent.completed_at,
+            epoch: sent.epoch,
+            q: sent.q,
+            dq: sent.dq,
+            acceleration: self.acceleration,
+            #[cfg(test)]
+            tangent_residual_rad_s: self.tangent_residual_rad_s,
+        }
+    }
+
+    fn sample(
+        mut self,
+        reference: &Reference,
+        at: Instant,
+        previous: Previous,
+        limits: MotionTuning,
+        mut sample: Sample,
+    ) -> Result<(Sample, Self), SampleStatus> {
+        // The held target owns position and velocity. Do not advance through
+        // time the writer missed before receiving the new publication.
+        let dt = at
+            .duration_since(previous.at)
+            .min(WRITE_PERIOD)
+            .as_secs_f64();
+        let window = velocity_window(
+            previous.dq,
+            self.acceleration,
+            sample.dq,
+            reference.joint_velocity,
+            [limits.acceleration; 7],
+            [limits.jerk; 7],
+            dt,
+        )
+        .map_err(|_| SampleStatus::Constraint)?;
+        let target = sample.dq;
+        let scale = jog_tangent_scale(target, window);
+        let tangent = target.map(|velocity| scale * velocity);
+        sample.dq = std::array::from_fn(|i| tangent[i].clamp(window.low[i], window.high[i]));
+        sample.q =
+            std::array::from_fn(|i| previous.q[i] + 0.5 * (previous.dq[i] + sample.dq[i]) * dt);
+        self.acceleration = std::array::from_fn(|i| (sample.dq[i] - previous.dq[i]) / dt);
+        #[cfg(test)]
+        {
+            self.tangent_residual_rad_s = (0..7).fold(0.0_f64, |residual, i| {
+                residual.hypot(sample.dq[i] - tangent[i])
+            });
+        }
+        if sample.dq != target {
+            sample.timing.status = SampleStatus::Bounded;
+        }
+        self.active = (0..7).any(|i| {
+            (sample.dq[i] - target[i]).abs() >= 1e-9 || self.acceleration[i].abs() >= 1e-7
+        });
+        Ok((sample, self))
+    }
+}
+
+fn jog_tangent_scale(target: [f64; 7], window: VelocityWindow) -> f64 {
+    let (mut low, mut high) = (0.0_f64, 1.0_f64);
+    for (i, &velocity) in target.iter().enumerate() {
+        if velocity == 0.0 {
+            if !(window.low[i]..=window.high[i]).contains(&0.0) {
+                low = 1.0;
+                high = 0.0;
+                break;
+            }
+        } else {
+            let a = window.low[i] / velocity;
+            let b = window.high[i] / velocity;
+            low = low.max(a.min(b));
+            high = high.min(a.max(b));
+        }
+    }
+    if low <= high {
+        return high;
+    }
+
+    // A changed tangent may leave no feasible common scale while the old
+    // acceleration is unwinding. Find the closest pair on the requested
+    // tangent segment and in the derivative window. The projection onto the
+    // window is componentwise and the squared distance is convex in scale.
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..32 {
+        let scale = (low + high) * 0.5;
+        let gradient: f64 = (0..7)
+            .map(|i| {
+                let velocity = scale * target[i];
+                target[i] * (velocity - velocity.clamp(window.low[i], window.high[i]))
+            })
+            .sum();
+        if gradient <= 0.0 {
+            low = scale;
+        } else {
+            high = scale;
+        }
+    }
+    (low + high) * 0.5
 }
 
 /// Latest successfully written servo batch and its calibration clock, if active.
@@ -906,41 +1133,147 @@ pub struct SentReference {
     /// trajectory velocity; the original program's acceleration no longer applies.
     pub fallback_hold: bool,
 }
+
+/// Encoded joint target and host write completion of a published servo batch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WiredReference {
+    pub completed_at: Instant,
+    pub q: [f64; 7],
+    pub epoch: u64,
+}
+
+/// Joint trajectory state from a completed continuous-jog recovery write.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JogRecoveryReceipt {
+    #[cfg(test)]
+    pub at: Instant,
+    pub completed_at: Instant,
+    pub epoch: u64,
+    pub q: [f64; 7],
+    pub dq: [f64; 7],
+    pub acceleration: [f64; 7],
+    /// Joint-velocity distance to the closest scaled requested tangent.
+    #[cfg(test)]
+    pub tangent_residual_rad_s: f64,
+}
+
+struct SentEntry {
+    reference: SentReference,
+    wire: Option<WiredReference>,
+    #[cfg(test)]
+    jog_recovery: Option<JogRecoveryReceipt>,
+}
+
+struct SentHistory {
+    writes: VecDeque<SentEntry>,
+    // The last recovery write remains available during ordinary heartbeats.
+    jog_recovery: Option<JogRecoveryReceipt>,
+}
+
 /// Successful writes in completion order, shared by the serial and control threads.
 /// Readers copy only the selected receipt. A disabled/cleared bus starts a new history.
 #[derive(Clone)]
-pub(crate) struct SentWrites(Arc<Mutex<VecDeque<SentReference>>>);
+pub(crate) struct SentWrites(Arc<Mutex<SentHistory>>);
 
 impl SentWrites {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(VecDeque::with_capacity(32))))
+        Self(Arc::new(Mutex::new(SentHistory {
+            writes: VecDeque::with_capacity(32),
+            jog_recovery: None,
+        })))
     }
 
     pub(crate) fn record(&self, receipt: Option<SentReference>) {
-        let mut writes = self.0.lock().unwrap();
+        self.record_completed(receipt, None, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_record_jog_recovery(&self, sent: SentReference, acceleration: [f64; 7]) {
+        let recovery = JogRecovery {
+            epoch: sent.epoch,
+            acceleration,
+            tangent_residual_rad_s: 0.0,
+            active: false,
+        };
+        self.record_completed(Some(sent), None, Some(recovery.receipt(sent)));
+    }
+
+    fn record_completed(
+        &self,
+        receipt: Option<SentReference>,
+        wire: Option<WiredReference>,
+        jog_recovery: Option<JogRecoveryReceipt>,
+    ) {
+        let mut history = self.0.lock().unwrap();
         match receipt {
-            Some(write) => {
-                if writes.len() == writes.capacity() {
-                    writes.pop_front();
+            Some(reference) => {
+                if jog_recovery.is_some()
+                    || history
+                        .jog_recovery
+                        .is_some_and(|last| last.epoch != reference.epoch)
+                {
+                    history.jog_recovery = jog_recovery;
                 }
-                writes.push_back(write);
+                if history.writes.len() == history.writes.capacity() {
+                    history.writes.pop_front();
+                }
+                history.writes.push_back(SentEntry {
+                    reference,
+                    wire,
+                    #[cfg(test)]
+                    jog_recovery,
+                });
             }
-            None => writes.clear(),
+            None => {
+                history.writes.clear();
+                history.jog_recovery = None;
+            }
         }
     }
 
     pub(crate) fn latest(&self) -> Option<SentReference> {
-        self.0.lock().unwrap().back().copied()
+        self.0
+            .lock()
+            .unwrap()
+            .writes
+            .back()
+            .map(|entry| entry.reference)
     }
 
     fn at(&self, at: Instant) -> Option<SentReference> {
         self.0
             .lock()
             .unwrap()
+            .writes
             .iter()
             .rev()
+            .map(|entry| &entry.reference)
             .find(|s| s.completed_at <= at)
             .copied()
+    }
+
+    fn wire_at(&self, at: Instant) -> Option<WiredReference> {
+        self.0
+            .lock()
+            .unwrap()
+            .writes
+            .iter()
+            .rev()
+            .find(|entry| entry.reference.completed_at <= at)
+            .and_then(|entry| entry.wire)
+    }
+
+    fn latest_wire(&self) -> Option<WiredReference> {
+        self.0
+            .lock()
+            .unwrap()
+            .writes
+            .back()
+            .and_then(|entry| entry.wire)
+    }
+
+    fn latest_jog_recovery(&self) -> Option<JogRecoveryReceipt> {
+        self.0.lock().unwrap().jog_recovery
     }
 }
 
@@ -950,6 +1283,7 @@ impl Committed {
             enable_epoch: 0,
             hold_scale: [1.0; 7],
             calibration: None,
+            jog_recovery: None,
             at,
             values,
             motion_velocity: values.map(|s| s.dq),
@@ -1016,15 +1350,35 @@ impl PublishedSetpoints {
             }
             _ => None,
         };
-        let sample = reference.sample_with_phase(at, previous, send_phase);
-        let (mut values, q, dq, gravity, timing, rejection) = match sample {
-            Ok(sample) => (
+        let jog_limits = match reference.sampling {
+            Sampling::ContinuousJog { limits } if !reference.stopping => Some(limits),
+            _ => None,
+        };
+        let recovery = committed
+            .and_then(|last| last.jog_recovery)
+            .filter(|jog| jog.active && jog.epoch == reference.epoch);
+        let sample = reference
+            .sample_with_phase(at, previous, send_phase)
+            .and_then(|sample| {
+                if let (Some(limits), Some(recovery), Some(previous)) =
+                    (jog_limits, recovery, previous)
+                {
+                    recovery
+                        .sample(reference, at, previous, limits, sample)
+                        .map(|(sample, recovery)| (sample, Some(recovery)))
+                } else {
+                    Ok((sample, None))
+                }
+            });
+        let (mut values, q, dq, gravity, timing, rejection, jog_recovery) = match sample {
+            Ok((sample, recovery)) => (
                 self.values,
                 sample.q,
                 sample.dq,
                 self.values.map(|s| s.tau),
                 sample.timing,
                 None,
+                recovery,
             ),
             Err(reason) => {
                 let committed = committed.filter(|c| c.servo().is_some()).ok_or_else(|| {
@@ -1037,6 +1391,18 @@ impl PublishedSetpoints {
                     committed.gravity,
                     reference.timing(at, reason),
                     Some(reason),
+                    (jog_limits.is_some()
+                        && matches!(
+                            reason,
+                            SampleStatus::Stale | SampleStatus::Future | SampleStatus::Constraint
+                        ))
+                    .then_some(JogRecovery {
+                        epoch: reference.epoch,
+                        acceleration: [0.0; 7],
+                        #[cfg(test)]
+                        tangent_residual_rad_s: 0.0,
+                        active: true,
+                    }),
                 )
             }
         };
@@ -1100,6 +1466,7 @@ impl PublishedSetpoints {
                 };
                 (reference.epoch, phase)
             }),
+            jog_recovery,
             values,
             motion_velocity: dq,
             gravity,
@@ -1120,6 +1487,7 @@ impl PublishedSetpoints {
 #[derive(Clone, Copy)]
 struct TransmitMetadata {
     seq: u64,
+    reference: Option<TransmitReference>,
     timing: Option<Timing>,
     motion_velocity: Option<[f64; 7]>,
     tuning: Option<ServoSample>,
@@ -1128,10 +1496,38 @@ impl TransmitMetadata {
     fn direct(seq: u64) -> Self {
         Self {
             seq,
+            reference: None,
             timing: None,
             motion_velocity: None,
             tuning: None,
         }
+    }
+}
+
+impl PublishedSetpoints {
+    fn trace_reference(&self, prepared: &Prepared, at: Instant) -> Option<TransmitReference> {
+        let reference = self.reference.as_ref()?;
+        let segment = match (&reference.sampling, prepared.calibration) {
+            (Sampling::Playback { .. }, _) => Some(TransmitSegment::TeachingPlayback),
+            (_, Some((_, PlaybackPhase::Original(_)))) => {
+                Some(TransmitSegment::CalibrationOriginal)
+            }
+            (_, Some((_, PlaybackPhase::Held { .. }))) => Some(TransmitSegment::CalibrationHeld),
+            (_, Some((_, PlaybackPhase::Resuming { .. }))) => {
+                Some(TransmitSegment::CalibrationResuming)
+            }
+            _ => None,
+        };
+        Some(TransmitReference {
+            generation: reference.generation,
+            epoch: reference.epoch,
+            tuning_revision: reference.tuning_revision,
+            published_age_ns: at
+                .checked_duration_since(reference.at)
+                .and_then(|age| u64::try_from(age.as_nanos()).ok()),
+            fallback_hold: prepared.rejection.is_some(),
+            segment,
+        })
     }
 }
 
@@ -1153,25 +1549,16 @@ fn sample_transmit(
     values: &[Setpoint; 7],
     metadata: TransmitMetadata,
     packets: &[[u8; COMMAND_LEN]; 7],
-    calibration: &[Calibration; 7],
+    wire: [[f64; 3]; 7],
+    completed_at: Instant,
 ) {
     let write_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-    // Read the fields actually sent, after calibration, f32 narrowing and
-    // integer rounding. Reuse the feedback conversion into joint coordinates.
-    // Disabled/clear packets describe their raw fields, not an active target.
-    let wire: [[f64; 3]; 7] = std::array::from_fn(|i| {
-        let packet = &packets[i];
-        calibration[i].feedback_motion(decode_motion(
-            packet[2] & 0x0f,
-            i16::from_le_bytes(packet[4..6].try_into().unwrap()),
-            i16::from_le_bytes(packet[6..8].try_into().unwrap()),
-            i32::from_le_bytes(packet[8..12].try_into().unwrap()),
-        ))
-    });
     journal.sample(
         started,
         TraceData::Transmit {
             seq: metadata.seq,
+            completed_after_ns: u64::try_from(completed_at.duration_since(started).as_nanos()).ok(),
+            reference: metadata.reference,
             timing: metadata.timing,
             tuning: metadata.tuning,
             mode: std::array::from_fn(|i| (packets[i][2] >> 4) & 0x07),
@@ -1235,6 +1622,7 @@ impl BusHandle {
         journal: Option<Journal>,
         reference_epoch: Arc<AtomicU64>,
     ) -> Result<Self, String> {
+        bus.trace_clock = journal.as_ref().map(|_| Arc::new(TraceWriteClock::new()));
         let reader_port = bus
             .port
             .try_clone()
@@ -1246,6 +1634,7 @@ impl BusHandle {
             budget: bus.budget,
             stats: BusStats::default(),
             incomplete_write: false,
+            trace_clock: bus.trace_clock.clone(),
         };
         let (setpoint_tx, mut setpoint_rx) = watch::channel(PublishedSetpoints {
             values: stopped_setpoints(),
@@ -1301,7 +1690,7 @@ impl BusHandle {
                                 }
                                 sent_tx.record(None);
                                 let failed = result.is_err();
-                                let _ = reply.send(result);
+                                let _ = reply.send(result.map(|_| ()));
                                 if failed {
                                     break;
                                 }
@@ -1347,7 +1736,7 @@ impl BusHandle {
                                 }
                                 sent_tx.record(None);
                                 let failed = result.is_err();
-                                let _ = reply.send(result);
+                                let _ = reply.send(result.map(|_| ()));
                                 if failed {
                                     break;
                                 }
@@ -1379,7 +1768,8 @@ impl BusHandle {
                             let writing = writer_gate.lock().unwrap();
                             let valid = last.is_current(&reference_epoch, Instant::now());
                             if valid && command_rx.is_empty() {
-                                if let Err(error) = bus.write_all_recorded(
+                                let written = prepared.committed(started);
+                                if let Err(error) = bus.write_all_observed(
                                     &prepared.values,
                                     writer_journal.as_ref().map(|journal| {
                                         (
@@ -1387,24 +1777,35 @@ impl BusHandle {
                                             started,
                                             TransmitMetadata {
                                                 seq: last.seq,
+                                                reference: last.trace_reference(&prepared, started),
                                                 timing: prepared.timing,
                                                 motion_velocity: Some(prepared.motion_velocity),
                                                 tuning: prepared.tuning,
                                             },
                                         )
                                     }),
+                                    |completion| {
+                                        let receipt =
+                                            written.sent(&last, completion.at, prepared.rejection);
+                                        let wire =
+                                            receipt.zip(completion.q_wire).map(|(receipt, q)| {
+                                                WiredReference {
+                                                    completed_at: receipt.completed_at,
+                                                    q,
+                                                    epoch: receipt.epoch,
+                                                }
+                                            });
+                                        let recovery = receipt
+                                            .zip(written.jog_recovery)
+                                            .map(|(receipt, recovery)| recovery.receipt(receipt));
+                                        sent_tx.record_completed(receipt, wire, recovery);
+                                    },
                                 ) {
                                     let _ = writer_failure.set(error.clone());
                                     sent_tx.record(None);
                                     let _ = writer_events.send(BusEvent::Error(error));
                                     break;
                                 }
-                                let written = prepared.committed(started);
-                                sent_tx.record(written.sent(
-                                    &last,
-                                    Instant::now(),
-                                    prepared.rejection,
-                                ));
                                 drop(writing);
                                 committed = Some(written);
                                 if let Some(reason) = prepared.rejection
@@ -1458,32 +1859,38 @@ impl BusHandle {
                     if reader_stop.load(Ordering::Acquire) {
                         break;
                     }
-                    match reader.read_available() {
-                        Ok(frames) => {
+                    match reader.read_chunk() {
+                        Ok(Some(ReadChunk {
+                            frames,
+                            at,
+                            transmit_completed_at,
+                        })) => {
                             for frame in frames {
                                 let received =
-                                    ReceivedFeedback::capture(frame, &reader_sent, Instant::now);
+                                    ReceivedFeedback::capture(frame, &reader_sent, || at);
                                 if let Some(journal) = journal.as_ref() {
                                     let frame = &received.value;
                                     journal.sample(
-                                        received.at,
-                                        TraceData::Feedback {
+                                        at,
+                                        TraceData::SerialFeedback {
                                             joint: frame.id,
                                             q: frame.q,
                                             dq: frame.dq,
                                             tau: frame.tau,
                                             temperature: frame.temperature,
-                                            winding_temperature: Some(frame.winding_temperature),
+                                            winding_temperature: frame.winding_temperature,
                                             voltage: frame.voltage,
                                             error: frame.error,
                                             mode: frame.mode,
                                             timeout: frame.timeout,
+                                            transmit_completed_at,
                                         },
                                     );
                                 }
                                 let _ = event_tx.send(BusEvent::Feedback(received));
                             }
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             let _ = reader_failure.set(error.clone());
                             let _ = event_tx.send(BusEvent::Error(error));
@@ -1557,6 +1964,18 @@ impl BusHandle {
 
     pub fn latest_reference(&self) -> Option<SentReference> {
         self.sent.latest()
+    }
+
+    pub(crate) fn wired_reference_at(&self, received_at: Instant) -> Option<WiredReference> {
+        self.sent.wire_at(received_at)
+    }
+
+    pub(crate) fn latest_wire(&self) -> Option<WiredReference> {
+        self.sent.latest_wire()
+    }
+
+    pub(crate) fn latest_jog_recovery(&self) -> Option<JogRecoveryReceipt> {
+        self.sent.latest_jog_recovery()
     }
 
     /// Call after invalidating the source epoch, before publishing its successor.
@@ -1751,7 +2170,7 @@ fn transient(e: &io::Error) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) use tests::paused_hold_bus;
+pub(crate) use tests::{paused_hold_bus, test_sdk_fixture_bus};
 
 #[cfg(test)]
 mod tests {
@@ -1897,6 +2316,12 @@ mod tests {
                 .is_some_and(|sent| sent.q[0] > 0.5)
         });
         let sent = handle.latest_reference().unwrap();
+        let wired = handle.latest_wire().unwrap();
+        assert_eq!(wired.epoch, sent.epoch);
+        assert_eq!(
+            handle.wired_reference_at(wired.completed_at).unwrap().q,
+            wired.q
+        );
         assert_eq!(sent.dq, [0.05; 7]);
         let bytes = wire.lock().unwrap().written.clone();
         let servo: Vec<_> = bytes
@@ -1908,6 +2333,7 @@ mod tests {
         assert!(servo.len() >= 7);
         assert!(servo.iter().all(|p| p[6..8] == [0, 0]));
         handle.disable().unwrap();
+        assert!(handle.latest_wire().is_none());
         let recording = finish_trace(&journal, &trace.id);
         let transmit = recording
             .samples
@@ -2465,6 +2891,175 @@ mod tests {
     }
 
     #[test]
+    fn continuous_jog_writer_ramps_from_its_confirmed_hold() {
+        let (mut bus, _) = fake_bus(Wire {
+            write_chunk: COMMAND_LEN,
+            ..Wire::default()
+        });
+        bus.budget = Duration::from_millis(30);
+        let handle = BusHandle::start(bus).unwrap();
+        let limits = crate::trajectory::MotionTuning::default();
+        let goal = [0.03, -0.02, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let publish = |seq, q| {
+            let mut reference =
+                Reference::joint_for_model(Instant::now(), q, goal, [0.0; 7], 1, 0, None);
+            reference.sampling = Sampling::ContinuousJog { limits };
+            let values = q.map(|q| Setpoint {
+                mode: DriveMode::Servo,
+                q,
+                kp: 60.0,
+                kd: 10.0,
+                ..stopped_setpoints()[0]
+            });
+            let at = Instant::now();
+            reference.at = at;
+            handle.publish(values, seq, reference).unwrap();
+            at
+        };
+        publish(1, [0.5; 7]);
+        wait_for_protocol(|| handle.latest_reference().is_some_and(|s| s.dq == goal));
+        wait_for_protocol(|| handle.latest_reference().is_some_and(|s| s.fallback_hold));
+        let fresh_at = publish(2, [0.7; 7]);
+        wait_for_protocol(|| {
+            handle
+                .latest_reference()
+                .is_some_and(|s| s.at >= fresh_at && !s.fallback_hold)
+        });
+        let sent = handle.sent.0.lock().unwrap();
+        let send_index = sent
+            .writes
+            .iter()
+            .position(|entry| entry.reference.at >= fresh_at && !entry.reference.fallback_hold)
+            .unwrap();
+        let held = sent.writes[send_index - 1].reference;
+        let resumed = sent.writes[send_index].reference;
+        let recovery = sent.writes[send_index].jog_recovery.unwrap();
+        drop(sent);
+        assert!(held.fallback_hold);
+        assert_eq!(held.dq, [0.0; 7]);
+        let dt = (resumed.at - held.at).min(WRITE_PERIOD).as_secs_f64();
+        assert!(resumed.dq[0] > 0.0);
+        assert!(resumed.dq[1] < 0.0);
+        assert!(
+            resumed.dq[0] <= limits.acceleration * dt + 1e-12,
+            "first fresh send jumped to {} rad/s over {dt}s",
+            resumed.dq[0]
+        );
+        assert!(resumed.dq[1].abs() <= limits.acceleration * dt + 1e-12);
+        assert!((resumed.dq[0] / goal[0] - resumed.dq[1] / goal[1]).abs() < 1e-12);
+        assert!((resumed.q[0] - held.q[0] - 0.5 * resumed.dq[0] * dt).abs() < 1e-12);
+        assert_eq!(recovery.at, resumed.at);
+        assert_eq!(recovery.completed_at, resumed.completed_at);
+        assert_eq!(recovery.epoch, resumed.epoch);
+        assert_eq!(recovery.q, resumed.q);
+        assert_eq!(recovery.dq, resumed.dq);
+        assert_eq!(recovery.acceleration[0], resumed.dq[0] / dt);
+        assert!(recovery.tangent_residual_rad_s < 1e-12);
+
+        wait_for_protocol(|| {
+            publish(3, [0.7; 7]);
+            handle.latest_reference().is_some_and(|s| {
+                !s.fallback_hold
+                    && (s.dq[0] - goal[0]).abs() < 1e-8
+                    && (s.dq[1] - goal[1]).abs() < 1e-8
+            })
+        });
+        assert!(handle.latest_jog_recovery().unwrap().at >= recovery.at);
+
+        let history = SentWrites::new();
+        history.test_record_jog_recovery(resumed, recovery.acceleration);
+        for tick in 1..=40 {
+            let elapsed = WRITE_PERIOD * tick;
+            history.record(Some(SentReference {
+                at: resumed.at + elapsed,
+                completed_at: resumed.completed_at + elapsed,
+                ..resumed
+            }));
+        }
+        assert_eq!(
+            history.latest_jog_recovery().unwrap().completed_at,
+            recovery.completed_at
+        );
+        history.record(Some(SentReference {
+            epoch: resumed.epoch + 1,
+            ..resumed
+        }));
+        assert!(history.latest_jog_recovery().is_none());
+    }
+
+    #[test]
+    fn recovery_minimizes_tangent_error_when_old_momentum_blocks_the_new_direction() {
+        let target = [0.03, -0.02, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let window = VelocityWindow {
+            low: [0.002, 0.001, 0.0, 0.0, 0.0, 0.0, 0.0],
+            high: [0.005, 0.004, 0.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        // The second joint must still move forward. At the closest point on
+        // the requested tangent, both commands remain on the lower bounds.
+        let scale = jog_tangent_scale(target, window);
+        let expected = (0.03 * 0.002 - 0.02 * 0.001) / (0.03 * 0.03 + 0.02 * 0.02);
+        assert!((scale - expected).abs() < 1e-9);
+        let residual = |scale: f64| {
+            (0..7).fold(0.0_f64, |norm, i| {
+                let tangent = scale * target[i];
+                norm.hypot(tangent - tangent.clamp(window.low[i], window.high[i]))
+            })
+        };
+        assert!(residual(scale) < residual(0.0));
+        assert!(residual(scale) < residual(1.0));
+    }
+
+    #[test]
+    fn continuous_jog_hold_recovery_is_bounded_and_scoped_to_the_jog_epoch() {
+        let start = Instant::now();
+        let limits = MotionTuning {
+            acceleration: 0.4,
+            jerk: 4.0,
+            ..MotionTuning::default()
+        };
+        let values = [Setpoint {
+            mode: DriveMode::Servo,
+            q: 0.5,
+            dq: 0.03,
+            kp: 60.0,
+            kd: 10.0,
+            ..stopped_setpoints()[0]
+        }; 7];
+        let mut reference = Reference::joint(start, [0.5; 7], [0.03; 7], [0.0; 7], 1, 1);
+        reference.sampling = Sampling::ContinuousJog { limits };
+        let mut published = PublishedSetpoints {
+            values,
+            seq: 1,
+            reference: Some(reference),
+        };
+        let moving = published.prepare(start, None).unwrap().committed(start);
+        let held_at = start + Duration::from_millis(60);
+        let held = published.prepare(held_at, Some(moving)).unwrap();
+        assert_eq!(held.rejection, Some(SampleStatus::Stale));
+        let held = held.committed(held_at);
+
+        let mid = held_at + Duration::from_millis(5);
+        published.reference.as_mut().unwrap().at = mid;
+        let resumed = published.prepare(mid, Some(held)).unwrap();
+        let dt = (mid - held_at).as_secs_f64();
+        assert_eq!(resumed.rejection, None);
+        assert_eq!(resumed.timing.unwrap().status, SampleStatus::Bounded);
+        assert!((resumed.motion_velocity[0] - limits.jerk * dt.powi(2)).abs() < 1e-12);
+
+        let mut next_epoch = published.clone();
+        next_epoch.reference.as_mut().unwrap().epoch += 1;
+        let new_jog = next_epoch.prepare(mid, Some(held)).unwrap();
+        assert!(new_jog.jog_recovery.is_none());
+
+        let stop = published.reference.as_mut().unwrap();
+        stop.stopping = true;
+        stop.dq = held.motion_velocity;
+        let stopping = published.prepare(mid, Some(held)).unwrap();
+        assert_eq!(stopping.motion_velocity, [0.0; 7]);
+        assert!(stopping.jog_recovery.is_none());
+    }
+
+    #[test]
     fn timed_bus_skips_canceled_motion_and_disable_cannot_be_revived() {
         let (bus, wire) = fake_bus(Wire {
             write_chunk: COMMAND_LEN,
@@ -2843,6 +3438,7 @@ mod tests {
         late_read: bool,
         pause_after_servo_packet: Option<(u8, Duration)>,
         hold_write: Option<(Sender<()>, EventReceiver<()>)>,
+        hold_motion_seen: bool,
         fail_once_for_mode: Option<(u8, io::ErrorKind)>,
         board: Option<EmulatedBoard>,
     }
@@ -2951,11 +3547,16 @@ mod tests {
             if pause.is_some() {
                 w.pause_after_servo_packet = None;
             }
-            let hold = if n == COMMAND_LEN && buf[2] == 0x90 && buf[6..8] == [0, 0] {
-                w.hold_write.take()
-            } else {
-                None
-            };
+            // An initial jerk ramp can quantize to zero. The next J0 after a
+            // moving J0 belongs to a later batch and can be the stale hold.
+            let mut hold = None;
+            if w.hold_write.is_some() && n == COMMAND_LEN && buf[2] == 0x90 {
+                if buf[6..8] != [0, 0] {
+                    w.hold_motion_seen = true;
+                } else if w.hold_motion_seen {
+                    hold = w.hold_write.take();
+                }
+            }
             drop(w);
             if let Some((entered, release)) = hold {
                 entered.send(()).unwrap();
@@ -3077,9 +3678,24 @@ mod tests {
                 budget: Duration::from_millis(4),
                 stats: BusStats::default(),
                 incomplete_write: false,
+                trace_clock: None,
             },
             wire,
         )
+    }
+
+    pub(crate) fn test_sdk_fixture_bus(
+        side: &str,
+        feedback: Vec<u8>,
+    ) -> (Bus, impl Fn() -> Vec<u8>) {
+        let (mut bus, wire) = fake_bus(Wire {
+            write_chunk: COMMAND_LEN,
+            after_tx: VecDeque::from([feedback]),
+            ..Wire::default()
+        });
+        bus.calibration = calibrations(side).unwrap();
+        bus.budget = TEST_IO_BUDGET;
+        (bus, move || wire.lock().unwrap().written.clone())
     }
 
     pub(super) fn emulated_board(
@@ -3192,6 +3808,50 @@ mod tests {
                 "trace value {actual} differs from {expected}"
             );
         }
+    }
+
+    #[test]
+    fn serial_trace_uses_final_write_and_last_chunk_of_split_feedback() {
+        let reply = unhex(golden()["feedback"][0]["packet"].as_str().unwrap());
+        let (mut bus, wire) = fake_bus(Wire {
+            write_chunk: COMMAND_LEN,
+            after_tx: VecDeque::from([reply[..7].to_vec(), reply[7..].to_vec()]),
+            ..Wire::default()
+        });
+        bus.budget = TEST_IO_BUDGET;
+        let clock = Arc::new(TraceWriteClock::new());
+        bus.trace_clock = Some(clock.clone());
+        let target = [Setpoint {
+            mode: DriveMode::Servo,
+            q: 0.500_123,
+            kp: 10.0,
+            kd: 1.0,
+            ..stopped_setpoints()[0]
+        }; 7];
+        let write = bus.write_all_recorded(&target, None).unwrap();
+        assert!(
+            clock
+                .completed_at(write.at - Duration::from_nanos(1))
+                .is_none()
+        );
+        assert!(write.at >= wire.lock().unwrap().command_times[6].1);
+        assert_eq!(
+            write.q_wire.unwrap(),
+            test_wire_targets("right", target.map(|s| s.q), [0.0; 7]).0
+        );
+        assert!(bus.read_available().unwrap().is_empty());
+        let chunk = bus.read_chunk().unwrap().unwrap();
+        assert_eq!(chunk.frames.len(), 1);
+        assert_eq!(chunk.transmit_completed_at, Some(write.at));
+        assert!(chunk.at >= write.at);
+        let later = bus.write_all_recorded(&target, None).unwrap();
+        assert_eq!(clock.completed_at(chunk.at), Some(write.at));
+        assert_eq!(clock.completed_at(later.at), Some(later.at));
+
+        let bytes_written = wire.lock().unwrap().written.len();
+        wire.lock().unwrap().fail_after = Some(bytes_written + COMMAND_LEN);
+        assert!(bus.write_all_recorded(&target, None).is_err());
+        assert!(clock.completed_at(Instant::now()).is_none());
     }
 
     #[test]
@@ -3325,8 +3985,8 @@ mod tests {
                     kp,
                     kd,
                     write_us,
-                    timing: _,
-                    tuning: _,
+                    completed_after_ns,
+                    ..
                 } = sample.data
                 else {
                     unreachable!()
@@ -3349,6 +4009,8 @@ mod tests {
                 assert_eq!(kp, values.map(|s| s.kp));
                 assert_eq!(kd, values.map(|s| s.kd));
                 assert!(write_us > 0);
+                assert_eq!(sample.at_ns.unwrap() / 1000, sample.at_us);
+                assert!(completed_after_ns.unwrap() + 199_000 <= write_us * 1000);
                 for (i, packet) in batch.as_chunks::<COMMAND_LEN>().0.iter().enumerate() {
                     assert_eq!(mode[i], (packet[2] >> 4) & 0x07);
                     // Feed the actual command fields through the independently
@@ -3437,7 +4099,13 @@ mod tests {
                     ],
                 );
                 assert_eq!(event.value.q, expected.q);
+                assert_eq!(sample.at_ns.unwrap() / 1000, sample.at_us);
                 assert_source_time(sample.at_us, event.at, before, after);
+                assert!(
+                    sample
+                        .causal_transmit_completed_at_ns
+                        .is_none_or(|completed| completed <= sample.at_ns.unwrap())
+                );
             }
         }
     }

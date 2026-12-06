@@ -32,6 +32,10 @@ export interface Pose {
   translation: [number, number, number];
   rotation: [number, number, number, number];
 }
+export interface ToolPayload {
+  mass_kg: number;
+  center_of_mass_m: [number, number, number];
+}
 export interface FrictionCurve {
   coulomb: number;
   static_friction: number;
@@ -75,6 +79,7 @@ export const DEFAULT_MOTION_TUNING: MotionTuning = {
   jerk: 6,
 };
 export interface CalibrationSettings {
+  auto_optimize?: boolean;
   axis: number | null;
   excursion: number;
   speed: number;
@@ -154,6 +159,20 @@ export interface TeachingPreview {
   approach_duration_ms: number;
   requested_speed_scale: number;
   effective_speed_scale: number;
+  recorded_duration_ms?: number;
+  recorded_time_map?: {
+    recorded_end_ms: number;
+    playback_end_ms: number;
+    start_speed: number;
+    end_speed: number;
+  }[];
+  retiming?: "requested" | "local" | "global";
+  limiting_interval?: {
+    axis: number;
+    kind: "velocity" | "acceleration" | "jerk";
+    recorded_start_ms: number;
+    recorded_end_ms: number;
+  };
   points: TeachingPreviewPoint[];
 }
 export interface TeachingMode {
@@ -171,8 +190,44 @@ export interface TeachingStatus {
   trajectory_id: string | null;
   elapsed_ms?: number;
   approach_duration_ms?: number;
+  approach_origin?: JointPositions;
+  wire?: { elapsed_ms: number; q: JointPositions };
+}
+export interface ReplayTerminal {
+  request_id: string;
+  trajectory_id: string;
+  elapsed_ms: number;
+  approach_duration_ms: number;
+  approach_origin: JointPositions;
+  wire?: { elapsed_ms: number; q: JointPositions };
+  feedback: { elapsed_ms: JointPositions; q: JointPositions };
+}
+interface CalibrationLag {
+  samples: number;
+  mean_ms: number;
+  max_ms: number;
 }
 export interface CalibrationMetrics {
+  tracking_repeatability?: number | null;
+  motion?: {
+    source: string;
+    samples: number;
+    start?: CalibrationLag;
+    reversal?: CalibrationLag;
+    pursuit_peak?: number;
+    peak_effort?: number;
+    hold?: { samples: number; position_bias: number; effort_mean: number };
+  } | null;
+  smoothness?: {
+    ripple_rms: number;
+    windows: number;
+    bands?: {
+      reference_velocity: number;
+      measured_velocity: number;
+      ripple_rms: number;
+      windows: number;
+    }[];
+  } | null;
   windows: number;
   velocity_rms: number;
   tracking_rms: number;
@@ -241,6 +296,13 @@ export interface Identification {
   negative: DirectionFit | null;
   inertia: number;
   max_friction?: number;
+  hold_residual?: { samples: number; mean: number; rms: number };
+  validation?: {
+    training_samples: number;
+    held_out_samples: number;
+    basic_rmse?: number;
+    selected_rmse?: number;
+  };
 }
 export interface CalibrationChoice {
   axis: number;
@@ -260,6 +322,7 @@ export interface CalibrationReport {
   center_reference: JointPositions;
   center_measured: JointPositions;
   tcp: Pose | null;
+  tool_payload?: ToolPayload;
   baseline: ServoTuning;
   recommended: ServoTuning | null;
   trials: CalibrationTrial[];
@@ -489,10 +552,16 @@ export function parseCalibrationReport(value: unknown): CalibrationReport {
         "valid_ms",
       ].every((key) =>
         Number.isFinite(metrics[key as keyof CalibrationMetrics]),
-      ));
+      ) &&
+      (metrics.smoothness == null ||
+        (validCount(metrics.smoothness.windows) &&
+          Number.isFinite(metrics.smoothness.ripple_rms) &&
+          metrics.smoothness.ripple_rms >= 0)));
   if (
     typeof report.id !== "string" ||
     !report.settings ||
+    (report.settings.auto_optimize !== undefined &&
+      typeof report.settings.auto_optimize !== "boolean") ||
     (axis !== null && !validAxis(axis)) ||
     (report.settings.max_friction != null &&
       (!Number.isFinite(report.settings.max_friction) ||
@@ -635,6 +704,8 @@ export interface Snapshot {
   tcp: Pose | null;
   tcp_transform: Pose | null;
   tcp_configured: boolean;
+  tool_payload?: ToolPayload;
+  jog_singularity_scale?: number;
   servo_tuning: ServoTuning;
   servo_tuning_revision: number;
   motion_tuning?: MotionTuning;
@@ -644,6 +715,7 @@ export interface Snapshot {
   teaching_mode?: TeachingMode | null;
   teaching_recording?: TeachingStatus | null;
   teaching?: TeachingStatus | null;
+  replay_terminal?: ReplayTerminal;
   latest_teaching?: TeachingSummary | null;
   last_result: Result | null;
   results: Result[];
@@ -694,6 +766,20 @@ export interface LogPage {
   total: number;
   total_pages: number;
   through_id: number;
+}
+export interface TraceMotionComparison {
+  time_source: string;
+  by_joint: {
+    joint: number;
+    plan_to_wire: TracePositionComparison;
+    wire_to_feedback: TracePositionComparison;
+  }[];
+}
+interface TracePositionComparison {
+  pairs: number;
+  elapsed_us: { p50: number | null; p95: number | null; max: number | null };
+  position_rms_rad: number | null;
+  position_peak_abs_rad: number | null;
 }
 export interface TraceSummary {
   id: string;
@@ -1025,6 +1111,13 @@ class DesktopApi {
       { signal },
     );
   }
+  async readTraceAnalysis(id: string, signal?: AbortSignal) {
+    return this.request<TraceMotionComparison>(
+      `/v1/traces/${encodeURIComponent(id)}/analysis`,
+      undefined,
+      { signal },
+    );
+  }
   async listCalibrations(limit = 20, signal?: AbortSignal) {
     const reports = await this.request<CalibrationReport[]>(
       `/v1/calibrations?limit=${encodeURIComponent(String(limit))}`,
@@ -1123,6 +1216,14 @@ class DesktopApi {
   }
   async readState(): Promise<Snapshot> {
     return this.request<Snapshot>("/v1/state");
+  }
+  async refreshState(): Promise<Snapshot> {
+    const epoch = this.view.connectionEpoch;
+    const snapshot = await this.readState();
+    if (!this.view.online || epoch !== this.view.connectionEpoch)
+      throw new Error("连接已变化");
+    this.accept(snapshot);
+    return this.view.snapshot;
   }
   async start() {
     this.stopped = false;
@@ -1376,12 +1477,13 @@ class DesktopApi {
       throw error;
     }
   }
-  async configureTcp(tcp: Pose): Promise<Pose> {
+  async configureTcp(tcp: Pose, payload?: ToolPayload): Promise<Pose> {
     const { snapshot, connectionEpoch } = this.view;
     const requestId = crypto.randomUUID();
+    const kind = payload ? "configure_tool" : "configure_tcp";
     const ack = await this.command(
-      "configure_tcp",
-      { tcp },
+      kind,
+      payload ? { tcp, tool_payload: payload } : { tcp },
       requestId,
       snapshot.generation,
     );
@@ -1405,13 +1507,18 @@ class DesktopApi {
             results.find((item) => item.request_id === requestId) ??
             (last_result?.request_id === requestId ? last_result : null);
           if (!result) return;
-          if (result.status !== "accepted" || result.code !== "configure_tcp") {
+          if (result.status !== "accepted" || result.code !== kind) {
             reject(new Error(result.message || "TCP 未应用"));
             return;
           }
           if (
             !tcp_configured ||
             !tcp_transform ||
+            (payload &&
+              (view.snapshot.tool_payload?.mass_kg !== payload.mass_kg ||
+                !view.snapshot.tool_payload?.center_of_mass_m.every(
+                  (value, axis) => value === payload.center_of_mass_m[axis],
+                ))) ||
             !tcp_transform.translation.every(
               (v, i) => v === tcp.translation[i],
             ) ||

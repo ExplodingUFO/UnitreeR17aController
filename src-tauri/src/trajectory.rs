@@ -42,6 +42,12 @@ impl MotionTuning {
     }
 }
 
+/// Normalized fifth-order position profile with stationary endpoints.
+pub(crate) fn quintic_progress(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+}
+
 /// Quintic position profile with zero endpoint velocity and acceleration.
 /// Peak normalized derivatives are 1.875, 10/sqrt(3), and 60.
 pub fn segment_duration(distance: f64, speed: f64, acceleration: f64, jerk: f64) -> f64 {

@@ -6,6 +6,7 @@ use std::{
     fs,
     io::{self, Write},
 };
+use unitree_controller_lib::TraceRecording;
 
 type Joints = [f64; 7];
 const FRESH_US: u64 = 200_000;
@@ -45,6 +46,8 @@ struct TuningSummary {
 struct Recording {
     trace: Capture,
     samples: Vec<Sample>,
+    #[serde(skip)]
+    motion_comparison: Option<Value>,
 }
 #[derive(Deserialize, Serialize)]
 struct Capture {
@@ -109,7 +112,18 @@ fn parse(bytes: &[u8]) -> Result<Recording, String> {
     // Parse all numeric fields, including unused export fields: JSON NaN,
     // infinity and out-of-range numbers must fail before subset deserialization.
     let value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    serde_json::from_value(value).map_err(|e| e.to_string())
+    let has_serial_receipts = value["samples"].as_array().is_some_and(|samples| {
+        samples.iter().any(|sample| {
+            !sample["completed_after_ns"].is_null()
+                || !sample["causal_transmit_completed_at_ns"].is_null()
+        })
+    });
+    let mut recording: Recording = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    if has_serial_receipts {
+        let full: TraceRecording = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        recording.motion_comparison = Some(json!(full.motion_comparison()?));
+    }
+    Ok(recording)
 }
 
 fn finite(values: impl IntoIterator<Item = f64>) -> Result<(), String> {
@@ -316,6 +330,7 @@ fn summarize(mut recording: Recording) -> Result<Value, String> {
         .collect();
     Ok(json!({
         "capture": recording.trace, "quantile_method": "nearest_rank",
+        "motion_comparison": recording.motion_comparison,
         "intervals_us": {"control": intervals[0], "transmit": intervals[1],
             "feedback_by_joint": &intervals[2..]},
         "batch_write_us": quantiles(writes),
@@ -399,6 +414,36 @@ mod tests {
         json!({"revision": revision, "dq_feedforward": ([0.0; 7]),
             "tau_gravity": ([2.75; 7]), "friction_requested": ([0.5; 7]),
             "friction_applied": ([0.25; 7]), "clamped": ([true; 7])})
+    }
+
+    #[test]
+    fn precise_export_uses_the_shared_motion_comparison() {
+        let mut c = control(1, true, Some(0), Some(1.0), Some(2.0));
+        for (key, value) in json!({"at_ns": 1100, "seq": 5, "generation": 3, "stopping": false,
+            "motion": 0, "axis": null, "tau_ff": ([0.0; 7]), "tau": ([None::<f64>; 7]),
+            "voltage": ([None::<f64>; 7])})
+        .as_object()
+        .unwrap()
+        {
+            c[key] = value.clone();
+        }
+        let mut tx = transmit(2, 5);
+        tx["at_ns"] = json!(2200);
+        tx["completed_after_ns"] = json!(100);
+        tx["reference"] = json!({"generation": 3, "epoch": 7, "tuning_revision": 0,
+            "published_age_ns": 1100, "fallback_hold": false});
+        tx["kp"] = json!(([10.0; 7]));
+        tx["kd"] = json!(([1.0; 7]));
+        let rx = json!({"at_us": 2, "at_ns": 2400, "source": "feedback", "joint": 0,
+            "causal_transmit_completed_at_ns": 2300, "q": 1.0, "dq": 0.0, "tau": 0.0,
+            "temperature": 28.0, "voltage": 48.0, "error": 0, "mode": 1, "timeout": false});
+        let result = summarize(recording(vec![rx, tx, c])).unwrap();
+        let motion = &result["motion_comparison"];
+        assert_eq!(motion["time_source"], "host_write_and_read");
+        let joint = &motion["by_joint"][0];
+        assert_eq!(joint["plan_to_wire"]["elapsed_us"]["max"], 1.2);
+        assert_eq!(joint["wire_to_feedback"]["elapsed_us"]["max"], 0.1);
+        assert_eq!(joint["wire_to_feedback"]["position_rms_rad"], 0.25);
     }
 
     #[test]
