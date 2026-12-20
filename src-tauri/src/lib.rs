@@ -1,3 +1,5 @@
+mod bench;
+pub use bench::run_simulator;
 mod arm;
 mod calibration;
 mod calibration_path;

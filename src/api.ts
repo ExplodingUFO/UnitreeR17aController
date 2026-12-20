@@ -687,7 +687,7 @@ export type Action = {
   progress: number;
 } & (
   | { space: Space; mode: "continuous" | "step"; axis: number }
-  | { space: "joint"; mode: "return"; axis: null }
+  | { space: "joint"; mode: "return" | "bench_joint"; axis: null }
   | { space: "cartesian"; mode: "move_tcp"; axis: null }
   | { space: "joint"; mode: "teaching" | "replay"; axis: null }
   | { space: Space; mode: "calibration"; axis: number }

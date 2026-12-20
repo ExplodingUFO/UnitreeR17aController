@@ -50,7 +50,6 @@ impl ToolPayload {
 }
 
 impl Pose {
-    #[cfg(test)]
     pub fn identity() -> Self {
         Self {
             translation: [0.0; 3],
@@ -194,7 +193,11 @@ impl TcpPosePath {
 
     pub(crate) fn at_reference_goal(self, pose: &Pose) -> bool {
         // Leave room for board response and wire quantization at the endpoint.
-        Self::within(&self.goal, pose, 0.4)
+        Self::reference_matches(&self.goal, pose)
+    }
+
+    pub(crate) fn reference_matches(expected: &Pose, actual: &Pose) -> bool {
+        Self::within(expected, actual, 0.4)
     }
 
     fn within(expected: &Pose, actual: &Pose, scale: f64) -> bool {
@@ -579,6 +582,20 @@ impl Kinematics {
         trust_radius: f64,
         bounds: ContinuationBounds,
     ) -> Result<[f64; 7], String> {
+        self.continue_pose_with_residual(seed, tcp, target, trust_radius, bounds, |_| false)
+    }
+
+    /// Preserve the best bounded iterate when a path sample can tolerate
+    /// residual error at a joint boundary. Exact IK remains the first choice.
+    pub(crate) fn continue_pose_with_residual(
+        &self,
+        seed: &[f64; 7],
+        tcp: &TcpTransform,
+        target: &Pose,
+        trust_radius: f64,
+        bounds: ContinuationBounds,
+        accept_residual: impl Fn(&Pose) -> bool,
+    ) -> Result<[f64; 7], String> {
         to_isometry(target)?;
         if !trust_radius.is_finite() || trust_radius <= 0.0 {
             return Err("invalid IK continuation trust region".into());
@@ -635,6 +652,9 @@ impl Kinematics {
                     break;
                 }
             }
+            if improved.is_none() && accept_residual(&pose) {
+                return Ok(q);
+            }
             q = improved.ok_or("local geometry continuation reached its boundary")?;
         }
         Err("local geometry continuation did not converge".into())
@@ -658,10 +678,33 @@ impl Kinematics {
     }
 
     fn evaluate(&self, q: &[f64; 7], tcp: &TcpTransform) -> Result<(Pose, Jacobian), String> {
+        self.evaluate_chain(q, tcp, &mut [Vector3::zeros(); 7])
+    }
+
+    pub(crate) fn fk_links(
+        &self,
+        q: &[f64; 7],
+        tcp: &Pose,
+    ) -> Result<(Pose, [[f64; 3]; 9]), String> {
+        let mut origins = [Vector3::zeros(); 7];
+        let (pose, _) = self.evaluate_chain(q, tcp, &mut origins)?;
+        let mut links = [[0.; 3]; 9];
+        for (i, origin) in origins.into_iter().enumerate() {
+            links[i + 1] = origin.into();
+        }
+        links[8] = pose.translation;
+        Ok((pose, links))
+    }
+
+    fn evaluate_chain(
+        &self,
+        q: &[f64; 7],
+        tcp: &Pose,
+        origins: &mut [Vector3<f64>; 7],
+    ) -> Result<(Pose, Jacobian), String> {
         self.validate_q(q)?;
         let tcp = to_isometry(tcp)?;
         let mut transform = Isometry3::identity();
-        let mut origins = [Vector3::zeros(); 7];
         let mut axes = [Vector3::zeros(); 7];
         for (i, joint) in self.joints.iter().enumerate() {
             transform *= joint.origin;

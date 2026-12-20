@@ -120,7 +120,11 @@ async fn launch_with_commands(
                 .collect::<Vec<_>>(),
         )
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static("x-bench-client"),
+        ])
         .expose_headers([header::CONTENT_DISPOSITION]);
     // Keep Axum's default 2 MiB JSON limit: formatted calibration programmes
     // can exceed 16 KiB without containing any more motion data.
@@ -144,6 +148,7 @@ async fn launch_with_commands(
         .route("/v1/traces/{id}/analysis", get(trace_analysis))
         .route("/v1/events", get(events))
         .with_state(state.clone())
+        .nest("/v1/bench", crate::bench::hardware(state.arm.clone()))
         .layer(middleware::from_fn_with_state(state, authorize))
         .layer(cors);
     let (stop, stopped) = oneshot::channel();

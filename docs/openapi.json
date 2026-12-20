@@ -42,6 +42,494 @@
     }
   ],
   "paths": {
+    "/v1/bench/state": {
+      "get": {
+        "operationId": "benchState",
+        "tags": [
+          "Bench"
+        ],
+        "summary": "读取 Bench 状态",
+        "description": "实机反馈过期或缺失返回 503。动作结束时检查 id、moving 和 error。",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BenchState"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "default": {
+            "description": "请求无效、控制权冲突、反馈缺失或操作失败。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/bench/preview": {
+      "post": {
+        "operationId": "benchPreview",
+        "tags": [
+          "Bench"
+        ],
+        "summary": "预览关节角或 TCP",
+        "description": "无需租约。单点 FK / IK 或两关节构型之间的路径比例采样。linear 的平移沿直线，旋转沿最短弧。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BenchPreview"
+              },
+              "example": {
+                "positions": [
+                  0.1,
+                  0.1,
+                  0,
+                  0.1,
+                  0,
+                  0,
+                  0
+                ],
+                "from": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "mode": "linear",
+                "fraction": 0.5
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BenchGeometry"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "default": {
+            "description": "请求无效、控制权冲突、反馈缺失或操作失败。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/bench/control": {
+      "post": {
+        "operationId": "benchControl",
+        "tags": [
+          "Bench"
+        ],
+        "summary": "管理 Bench 控制权",
+        "description": "与桌面端共用控制权，5 秒有效，建议每 2 秒续租。固定使用同一个 X-Bench-Client。",
+        "parameters": [
+          {
+            "name": "X-Bench-Client",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "example": "bench-a"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "enum": [
+                      "acquire",
+                      "renew",
+                      "release"
+                    ]
+                  }
+                },
+                "required": [
+                  "action"
+                ]
+              },
+              "example": {
+                "action": "acquire"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "maxProperties": 0
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "default": {
+            "description": "请求无效、控制权冲突、反馈缺失或操作失败。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/bench/move": {
+      "post": {
+        "operationId": "benchMove",
+        "tags": [
+          "Bench"
+        ],
+        "summary": "提交 Bench 动作",
+        "description": "需要 X-Bench-Client 租约。实机 duration_s 为最短时长。返回后轮询 /v1/bench/state。",
+        "parameters": [
+          {
+            "name": "X-Bench-Client",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "example": "bench-a"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BenchMove"
+              },
+              "example": {
+                "positions": [
+                  0.1,
+                  0.1,
+                  0,
+                  0.1,
+                  0,
+                  0,
+                  0
+                ],
+                "duration_s": 2
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "default": {
+            "description": "请求无效、控制权冲突、反馈缺失或操作失败。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/bench/stop": {
+      "post": {
+        "operationId": "benchStop",
+        "tags": [
+          "Bench"
+        ],
+        "summary": "停止 Bench 动作",
+        "description": "需要 X-Bench-Client 租约。实机等待七轴静止反馈，未确认则返回错误。",
+        "parameters": [
+          {
+            "name": "X-Bench-Client",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "example": "bench-a"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "maxProperties": 0
+              },
+              "example": {}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "maxProperties": 0
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "default": {
+            "description": "请求无效、控制权冲突、反馈缺失或操作失败。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/bench/models/manifest.json": {
+      "get": {
+        "operationId": "benchModelManifest",
+        "tags": [
+          "Bench"
+        ],
+        "summary": "读取原始模型清单，urdf 字段前加 /v1/bench 后访问",
+        "responses": {
+          "200": {
+            "description": "读取原始模型清单，urdf 字段前加 /v1/bench 后访问",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "description": "模型路径不在允许列表中",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/bench/models/{side}/robot.urdf": {
+      "get": {
+        "operationId": "benchModelUrdf",
+        "tags": [
+          "Bench"
+        ],
+        "summary": "读取指定侧的 URDF，网格路径相对于本文件",
+        "parameters": [
+          {
+            "name": "side",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "right",
+                "left"
+              ]
+            },
+            "example": "right"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "读取指定侧的 URDF，网格路径相对于本文件",
+            "content": {
+              "application/xml": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "description": "模型路径不在允许列表中",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/bench/models/{side}/meshes/{file}": {
+      "get": {
+        "operationId": "benchModelMesh",
+        "tags": [
+          "Bench"
+        ],
+        "summary": "读取指定侧的原始二进制 STL",
+        "parameters": [
+          {
+            "name": "side",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "right",
+                "left"
+              ]
+            },
+            "example": "right"
+          },
+          {
+            "name": "file",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "Link1.STL",
+                "Link2.STL",
+                "Link3.STL",
+                "Link4.STL",
+                "Link5.STL",
+                "Link6.STL",
+                "Link7.STL",
+                "base_link.STL"
+              ]
+            },
+            "example": "Link1.STL"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "读取指定侧的原始二进制 STL",
+            "content": {
+              "model/stl": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "description": "模型路径不在允许列表中",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/ports": {
       "get": {
         "operationId": "listPorts",
@@ -3349,6 +3837,180 @@
       }
     },
     "schemas": {
+      "BenchPositions": {
+        "type": "array",
+        "items": {
+          "type": "number"
+        },
+        "minItems": 7,
+        "maxItems": 7,
+        "description": "J1 至 J7 关节角 (rad)。"
+      },
+      "BenchGeometry": {
+        "type": "object",
+        "properties": {
+          "positions": {
+            "$ref": "#/components/schemas/BenchPositions"
+          },
+          "tcp": {
+            "$ref": "#/components/schemas/Pose"
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "minItems": 9,
+            "maxItems": 9,
+            "description": "基座原点、七个关节原点、TCP，基座坐标系 xyz (m)。"
+          }
+        },
+        "required": [
+          "positions",
+          "tcp",
+          "links"
+        ]
+      },
+      "BenchState": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/BenchGeometry"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "最近一次成功受理的 Bench 动作 ID。"
+              },
+              "moving": {
+                "type": "boolean"
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "simulation": {
+                "type": "boolean"
+              },
+              "source": {
+                "type": "string",
+                "enum": [
+                  "feedback",
+                  "simulator"
+                ]
+              },
+              "side": {
+                "type": "string",
+                "enum": [
+                  "left",
+                  "right"
+                ],
+                "description": "当前机械臂侧别，用于选择模型。模拟器使用 right。"
+              }
+            },
+            "required": [
+              "id",
+              "moving",
+              "error",
+              "simulation",
+              "source",
+              "side"
+            ]
+          }
+        ]
+      },
+      "BenchPreview": {
+        "type": "object",
+        "properties": {
+          "positions": {
+            "$ref": "#/components/schemas/BenchPositions"
+          },
+          "tcp": {
+            "$ref": "#/components/schemas/Pose"
+          },
+          "from": {
+            "$ref": "#/components/schemas/BenchPositions"
+          },
+          "fraction": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "mode": {
+            "enum": [
+              "joint",
+              "linear"
+            ]
+          }
+        },
+        "required": [],
+        "oneOf": [
+          {
+            "required": [
+              "positions"
+            ]
+          },
+          {
+            "required": [
+              "tcp"
+            ]
+          }
+        ],
+        "dependentRequired": {
+          "from": [
+            "positions",
+            "fraction",
+            "mode"
+          ],
+          "fraction": [
+            "from"
+          ],
+          "mode": [
+            "from"
+          ]
+        }
+      },
+      "BenchMove": {
+        "type": "object",
+        "properties": {
+          "positions": {
+            "$ref": "#/components/schemas/BenchPositions"
+          },
+          "tcp": {
+            "$ref": "#/components/schemas/Pose"
+          },
+          "duration_s": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        },
+        "required": [
+          "duration_s"
+        ],
+        "oneOf": [
+          {
+            "required": [
+              "positions"
+            ]
+          },
+          {
+            "required": [
+              "tcp"
+            ]
+          }
+        ]
+      },
       "ApiError": {
         "type": "object",
         "properties": {
@@ -5193,6 +5855,7 @@
               "continuous",
               "step",
               "return",
+              "bench_joint",
               "move_tcp",
               "calibration",
               "replay"
@@ -5205,7 +5868,7 @@
             ],
             "minimum": 0,
             "maximum": 6,
-            "description": "点动轴索引；mode=return/replay 时为 null 且 space=joint，mode=move_tcp 时为 null 且 space=cartesian。mode=calibration 时为正在测试的关节索引。独立位置录制不创建 action。"
+            "description": "点动轴索引；mode=return/replay/bench_joint 时为 null 且 space=joint，mode=move_tcp 时为 null 且 space=cartesian。mode=calibration 时为正在测试的关节索引。独立位置录制不创建 action。"
           },
           "progress": {
             "type": "number",
@@ -5228,6 +5891,7 @@
                 "mode": {
                   "enum": [
                     "return",
+                    "bench_joint",
                     "replay"
                   ]
                 }

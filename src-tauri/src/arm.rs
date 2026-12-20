@@ -1,3 +1,6 @@
+mod bench_control;
+use crate::bench;
+
 #[cfg(test)]
 use crate::trajectory::{JOINT_ACCELERATION, JOINT_JERK, JOINT_SPEED};
 use crate::{
@@ -121,6 +124,8 @@ pub struct Communication {
 }
 #[derive(Clone, Serialize)]
 pub struct Snapshot {
+    #[serde(skip)]
+    bench: bench_control::Observation,
     pub seq: u64,
     pub generation: u64,
     pub phase: Phase,
@@ -324,6 +329,7 @@ impl Operation {
 }
 
 enum Work {
+    Bench(bench_control::Request),
     PrepareClose(bool, Instant, oneshot::Sender<Result<(), ApiError>>),
     Control(
         ControlRequest,
@@ -549,6 +555,7 @@ impl ArmHandle {
 }
 
 struct Lease {
+    bench_client: Option<String>,
     client_id: String,
     secret: String,
     expires: Instant,
@@ -563,6 +570,9 @@ struct Observation {
     reason = "TCP path stays inline with the copyable motion state"
 )]
 enum MotionMode {
+    BenchJoint {
+        settled_send: Option<Instant>,
+    },
     Continuous,
     Step,
     MoveTcp {
@@ -581,6 +591,7 @@ impl MotionMode {
         match self {
             Self::Continuous => "continuous",
             Self::Step => "step",
+            Self::BenchJoint { .. } => "bench_joint",
             Self::MoveTcp { .. } => "move_tcp",
             Self::Return { .. } => "return",
         }
@@ -789,6 +800,7 @@ struct Core {
     close_requested: bool,
     phase: Phase,
     lease: Option<Lease>,
+    bench: bench::Status,
     motion: Option<Motion>,
     calibration: Option<CalibrationRun>,
     calibration_result: Option<CalibrationStatus>,
@@ -862,6 +874,7 @@ impl Core {
             close_requested: false,
             phase: Phase::Disconnected,
             lease: None,
+            bench: bench::Status::default(),
             motion: None,
             calibration: None,
             calibration_result: None,
@@ -933,6 +946,16 @@ impl Core {
             &result.message,
             Some(&result.request_id),
         );
+        // Other API callers choose their own request_id. An unrelated
+        // rejection with the same ID must never terminate a bench move.
+        if self.bench.moving
+            && self.bench.id.as_deref() == Some(&result.request_id)
+            && matches!(result.status.as_str(), "completed" | "cancelled" | "failed")
+        {
+            self.bench.moving = false;
+            self.bench.error = (result.status != "completed")
+                .then(|| format!("{}: {}", result.code, result.message));
+        }
         self.results.push_front(result);
         self.results.truncate(32);
         self.dirty = true;
@@ -1254,6 +1277,7 @@ impl Core {
                 self.recording_ids.clear();
                 let secret = uuid::Uuid::new_v4().to_string();
                 self.lease = Some(Lease {
+                    bench_client: None,
                     client_id: request.client_id,
                     secret: secret.clone(),
                     expires: now + Duration::from_millis(LEASE_MS),
@@ -1318,6 +1342,7 @@ impl Core {
                 }
                 let _ = reply.send(result);
             }
+            Work::Bench(request) => self.bench_work(request, now, publisher),
             Work::Command(request, received) => self.command(request, received, now),
         }
     }
@@ -3288,6 +3313,25 @@ impl Core {
         disconnect_after: bool,
         now: Instant,
     ) -> Result<(), ApiError> {
+        self.begin_joint_target(
+            id,
+            target,
+            speed,
+            MotionMode::Return { disconnect_after },
+            0.,
+            now,
+        )
+    }
+
+    fn begin_joint_target(
+        &mut self,
+        id: &str,
+        target: [f64; 7],
+        speed: f64,
+        mode: MotionMode,
+        minimum_s: f64,
+        now: Instant,
+    ) -> Result<(), ApiError> {
         let anchor = self.motion_anchor(now)?;
         if !speed.is_finite() || speed <= 0.0 {
             return Err(ApiError::new("speed_limit", "收纳速度必须为正数"));
@@ -3326,10 +3370,10 @@ impl Core {
             direction: 0.0,
             speed,
             frame: Frame::Base,
-            mode: MotionMode::Return { disconnect_after },
+            mode,
             amount: distance,
             started: now,
-            duration,
+            duration: duration.max(minimum_s),
             initial: anchor,
             target,
             initial_pose: None,
@@ -3840,6 +3884,10 @@ impl Core {
             return;
         };
         let elapsed = now.saturating_duration_since(motion.started).as_secs_f64();
+        if self.bench.moving && elapsed > motion.duration + 5.0 {
+            self.end_motion_at("failed", "settle_timeout", "运动结束未得到反馈确认", now);
+            return;
+        }
         if let Some(plan) = &motion.planned {
             let sent = self
                 .bus
@@ -3963,6 +4011,11 @@ impl Core {
                 return;
             }
             if self.at_rest() {
+                if let MotionMode::BenchJoint { settled_send } = mode
+                    && !self.bench_joint_settled(settled_send)
+                {
+                    return;
+                }
                 if let MotionMode::Return { disconnect_after } = mode {
                     let completed = self.motion.take().unwrap();
                     let internal = completed.calibration;
@@ -4213,7 +4266,7 @@ impl Core {
             let actual = model
                 .fk(&measured, tcp)
                 .map_err(|e| ApiError::new("kinematics", e))?;
-            if path.at_goal(&actual) {
+            if path.at_goal(&actual) && (!self.bench.moving || self.bench_stationary()) {
                 let motion = self.motion.take().unwrap();
                 self.bump_generation();
                 self.phase();
@@ -4529,7 +4582,7 @@ impl Core {
                     (_, MotionMode::Return { .. }) => 5,
                     (_, MotionMode::MoveTcp { .. }) => 6,
                     (Space::Joint, MotionMode::Continuous) => 1,
-                    (Space::Joint, MotionMode::Step) => 2,
+                    (_, MotionMode::BenchJoint { .. }) | (Space::Joint, MotionMode::Step) => 2,
                     (Space::Cartesian, MotionMode::Continuous) => 3,
                     (Space::Cartesian, MotionMode::Step) => 4,
                 }),
@@ -4537,7 +4590,9 @@ impl Core {
                     .filter(|m| {
                         !matches!(
                             m.mode,
-                            MotionMode::Return { .. } | MotionMode::MoveTcp { .. }
+                            MotionMode::Return { .. }
+                                | MotionMode::MoveTcp { .. }
+                                | MotionMode::BenchJoint { .. }
                         )
                     })
                     .map(|m| m.axis as u8),
@@ -4835,6 +4890,7 @@ impl Core {
             .as_ref()
             .map(|motion| {
                 match motion.mode {
+                    MotionMode::BenchJoint { .. } => return "bench joint".into(),
                     MotionMode::Return { .. } => return "return joint".into(),
                     MotionMode::MoveTcp { .. } => return "move_tcp".into(),
                     _ => {}
@@ -5108,6 +5164,7 @@ impl Core {
             })
             .max();
         Snapshot {
+            bench: self.bench_observation(now),
             seq: self.seq,
             generation: self.generation,
             phase: self.phase,
@@ -5150,7 +5207,9 @@ impl Core {
                         mode: motion.mode.name().into(),
                         axis: (!matches!(
                             motion.mode,
-                            MotionMode::Return { .. } | MotionMode::MoveTcp { .. }
+                            MotionMode::Return { .. }
+                                | MotionMode::MoveTcp { .. }
+                                | MotionMode::BenchJoint { .. }
                         ))
                         .then_some(motion.axis),
                         progress: if motion.mode.timed() {
@@ -5975,6 +6034,89 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let journal = Journal::start(directory.path().join("events.sqlite3")).unwrap();
         (Core::new(journal), directory)
+    }
+
+    #[test]
+    fn bench_linear_from_zero_passes_the_controller_and_send_guard() {
+        let goal = Kinematics::load("right")
+            .unwrap()
+            .fk(&[0.06, 0., 0., 0., 0., 0., 0.], &Pose::identity())
+            .unwrap();
+        check_bench_traverse([0.; 7], goal);
+    }
+
+    #[test]
+    fn bench_tcp_jogs_both_ways_on_all_base_axes() {
+        let q = [0.3, 0.7, 1.1, 0.9, -0.4, 0.2, -0.3];
+        let pose = Kinematics::load("right")
+            .unwrap()
+            .fk(&q, &Pose::identity())
+            .unwrap();
+        for axis in 0..6 {
+            for sign in [-1., 1.] {
+                let mut delta = [0.; 6];
+                delta[axis] = sign * if axis < 3 { 0.001 } else { 0.01 };
+                check_bench_traverse(
+                    q,
+                    kinematics::offset_pose(&pose, delta, Frame::Base).unwrap(),
+                );
+            }
+        }
+    }
+
+    fn check_bench_traverse(q: [f64; 7], goal: Pose) {
+        let mut now = Instant::now();
+        let (mut core, _directory) = observed_core(now);
+        core.enabled = true;
+        core.tcp = Some(Pose::identity());
+        core.reference = q;
+        follow_reference(&mut core, now);
+        let (bus, sent) = BusHandle::test_idle_bus();
+        core.bus = Some(bus);
+        core.apply_bench(
+            "test".into(),
+            bench::Command::Control(bench::Action::Acquire),
+            now,
+        )
+        .unwrap();
+        core.apply_bench(
+            "test".into(),
+            bench::Command::Move {
+                id: "linear".into(),
+                target: bench::Target::Tcp(goal),
+                duration_s: 0.6,
+            },
+            now,
+        )
+        .unwrap();
+        let duration = core.motion.as_ref().unwrap().duration;
+        for _ in 0..600 {
+            now += CONTROL_PERIOD;
+            follow_reference(&mut core, now);
+            core.advance(now, CONTROL_PERIOD.as_secs_f64());
+            if core.motion.is_none() {
+                break;
+            }
+            let sample = core.outgoing_reference().sample(now, None).unwrap();
+            sent.record(Some(SentReference {
+                at: now,
+                completed_at: now,
+                generation: core.generation,
+                epoch: core.reference_version,
+                q: sample.q,
+                dq: sample.dq,
+                calibration_phase: None,
+                feedforward_effort: [0.; 7],
+                fallback_hold: false,
+            }));
+        }
+        assert_eq!(
+            core.results.front().map(|r| r.code.as_str()),
+            Some("tcp_reached"),
+            "duration={duration}, error={:?}, q={:?}",
+            core.bench.error,
+            core.reference
+        );
     }
 
     #[test]
