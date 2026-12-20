@@ -6062,6 +6062,62 @@ mod tests {
         assert!(core.reference[4] < upper);
     }
 
+    #[test]
+    fn move_tcp_recovers_clearance_from_an_accumulated_wrist_pose() {
+        let goals: Vec<(Pose, f64, String)> =
+            serde_json::from_str(include_str!("../tests/fixtures/tcp-aligned-full.json")).unwrap();
+        // Independent starts captured from the failing run. Step 16 would
+        // finish just inside the stop by linear prediction. Step 17 starts
+        // inside the preferred margin and needs to move away from the stop.
+        for (step, anchor) in [
+            (
+                16,
+                [
+                    0.13941283837889812,
+                    0.8604907724891544,
+                    0.975752038999659,
+                    0.9574896083004065,
+                    -1.0751911350740988,
+                    0.7082099434739335,
+                    -0.2519641389938729,
+                ],
+            ),
+            (
+                17,
+                [
+                    0.10417897260264701,
+                    0.8863121291610154,
+                    0.9566001411770346,
+                    0.9630441745597336,
+                    -1.1847479680533988,
+                    0.7839502556805885,
+                    -0.20616962213144407,
+                ],
+            ),
+        ] {
+            let start = Instant::now();
+            let (mut core, _directory) = observed_core(start);
+            core.enabled = true;
+            let tcp = Pose {
+                translation: [0.013, -0.004, 0.018],
+                rotation: [0., 0., 0., 1.],
+            };
+            core.tcp = Some(tcp);
+            core.reference = anchor;
+            follow_reference(&mut core, start);
+            let goal = goals[step].0;
+            let model = core.model.as_ref().unwrap();
+            let delta = model.local_displacement(&anchor, &tcp, &goal).unwrap();
+            let upper = model.position_limits().1[5];
+            assert_eq!(anchor[5] + delta[5] < upper, step == 16);
+            check_tcp_traverse(&mut core, goal, start);
+            assert!(core.reference[5] < (anchor[5] + delta[5]).min(upper));
+            if step == 17 {
+                assert!(core.reference[5] < anchor[5]);
+            }
+        }
+    }
+
     fn check_tcp_traverse(core: &mut Core, goal: Pose, start: Instant) -> Instant {
         core.port = Some("memory-only".into());
         core.begin_move_tcp("test", goal, 0.02, start).unwrap();

@@ -57,3 +57,26 @@ cargo test --offline --locked --lib -- kinematics::tests:: trajectory::tests:: r
 ```sh
 cargo test --offline --locked --release --lib -- --list --ignored --exact server::tests::offline_motion_fixture
 ```
+
+## aligned-full 独立回归
+
+测试前假设为反向旋转并沿 Z 累计平移后，关节行程或局部逆解的线性预测误差导致后半段不能及时分担，也可能是控制与异步发送参考分离。用 8c37130、新仿真板、一条预动作和 17 条独立绝对目标，记录起点、规划、首次触发的保护分支和控制参考。修复后复测该序列、既有 59 条及小步，沿用原安全和终态条件。
+
+### 复现与修复
+
+`tests/fixtures/tcp-aligned-full.json` 来自 guidewire-dlc 的 `results/bench-control-20261220/aligned-full`。取 `direct-composite.json` 的 request 和 `sessions/2026-12-20_13-48-31_ccfe6731/coordination.jsonl` 的全部 17 次 dispatch。每轮从新仿真板开始，沿用原工具和时长，顺次执行绝对目标。未复刻原视觉等待时间和滑台动作。
+
+基线加临时诊断，5 轮中 1 轮通过，4 轮在第 17 步触发 `tcp_path_deviation`。4 次均是发送端 J6 超过 0.785 rad，超出量为 4.0–10.7 微弧度。第二轮拒发时，邻近的控制参考 J6 仍为 0.784988 rad，控制端 TCP 仍在路径容差内。原联调日志只记录了错误码，不能断言其失败瞬间与本次复现完全一致。
+
+第二轮第 16 步线性预测 J6 到 0.782418 rad，旧逻辑在预测未越界时不分担行程。第 17 步开始已到 0.783950 rad，预测还要增加 0.078496 rad。旧逻辑把辅助终点余量截到起点，J6 的目标净位移为零。其余关节动作引起的中间弯曲和发送采样误差仍可耗尽这点余量。这与 fresh-hand 的 J5 制动后 TCP 横向超差共用错误码，但触发的是不同检查。
+
+本次修改替代上文旧版按各轴位移留余量的规则。辅助终点统一按本步最大预测关节位移的 4% 预留行程，预测进入余量区就尝试受限逆解。起点已在余量区时允许辅助目标向内退。原范围重试、速度、加速度、加加速度、发送检查和终态判定保持不变。该余量是规划偏好，不能保证任意后续目标都可达。新增固定第 16、17 步原失败起点的逐周期测试，检查导数、发送保护、停稳和 J6 行程恢复。
+
+在 `src-tauri` 下单独执行下列命令。已在上轮列出的短测试和旧长回放可分别检查新旧工况。
+
+```sh
+cargo test --offline --locked --lib move_tcp_emulated_aligned_full -- --ignored --nocapture
+cargo test --offline --locked --release --lib move_tcp_emulated_aligned_full -- --ignored --nocapture
+```
+
+修订后默认测试构建 5 轮全部完成，每轮 18 个目标，第 17 步依次用时 1419.6、1420.0、1417.6、1409.0、1418.2 ms。release 独立一轮 18/18，第 17 步 1427.1 ms，终点误差 0.00101 mm / 0.000024 rad。旧长序列 59/59，固定小步 P50 为 469.6 ms。短测试 5 项通过，两个手动长测试均已另跑。该结果仅覆盖固定目标回放和受测调度条件。

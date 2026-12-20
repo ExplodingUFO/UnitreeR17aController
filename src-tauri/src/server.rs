@@ -2214,7 +2214,14 @@ mod tests {
         exercise_tcp(TcpCase::Accumulated).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "independent offline replay from a fresh board"]
+    async fn move_tcp_emulated_aligned_full() {
+        exercise_tcp(TcpCase::AlignedFull).await;
+    }
+
     enum TcpCase {
+        AlignedFull,
         CompletionAndStop,
         ShortSteps,
         Accumulated,
@@ -2382,6 +2389,10 @@ mod tests {
             let mut state = ready;
             let mut pose = from;
             let replay: Vec<(Pose, f64, String)> = match case {
+                TcpCase::AlignedFull => {
+                    serde_json::from_str(include_str!("../tests/fixtures/tcp-aligned-full.json"))
+                        .unwrap()
+                }
                 TcpCase::Accumulated => {
                     serde_json::from_str(include_str!("../tests/fixtures/tcp-targets.json"))
                         .unwrap()
@@ -2390,7 +2401,10 @@ mod tests {
             };
             // Repeat the fixture pre-move from the new measured pose after
             // the accumulated sequence, without resetting the emulated board.
-            let count = if matches!(case, TcpCase::Accumulated) {
+            let count = if matches!(case, TcpCase::AlignedFull) {
+                assert_eq!(replay.len(), 18);
+                replay.len()
+            } else if matches!(case, TcpCase::Accumulated) {
                 assert_eq!(replay.len(), 58);
                 replay.len() + 1
             } else {

@@ -736,20 +736,22 @@ impl Kinematics {
     ) -> Result<[f64; 7], String> {
         let bounds = self.continuation_bounds(anchor)?;
         let predicted = std::array::from_fn(|i| anchor[i] + delta[i]);
-        if (0..7).all(|i| (bounds.lower[i]..=bounds.upper[i]).contains(&predicted[i])) {
+        // Reserve room *before* reaching a model stop. Even when an axis
+        // has zero net travel, the other joints' motion can bend its IK path
+        // toward the stop. Scale clearance by the whole move, not that axis.
+        let travel = delta.into_iter().map(f64::abs).fold(0.0, f64::max);
+        let margin = travel * 0.04;
+        let mut inset = bounds;
+        // These are endpoint preferences only. Do not clip the inset to
+        // the anchor: it may itself be inside the margin after a prior move.
+        for i in 0..7 {
+            inset.lower[i] += margin;
+            inset.upper[i] -= margin;
+        }
+        if (0..7).all(|i| (inset.lower[i]..=inset.upper[i]).contains(&predicted[i])) {
             return Ok(predicted);
         }
-
-        // Waiting until a joint has to brake can leave too little time to
-        // redistribute motion through the redundant axis. Prefer a solution
-        // with room for tracking error, without excluding the original bounds.
-        let mut inset = bounds;
-        for i in 0..7 {
-            let margin = delta[i].abs() * 0.04;
-            inset.lower[i] = (bounds.lower[i] + margin).min(anchor[i]);
-            inset.upper[i] = (bounds.upper[i] - margin).max(anchor[i]);
-        }
-        let radius = 2.0 * delta.into_iter().map(f64::abs).fold(0.0, f64::max);
+        let radius = 2.0 * travel;
         self.continue_pose(anchor, tcp, goal, radius, inset)
             .or_else(|_| self.continue_pose(anchor, tcp, goal, radius, bounds))
     }
