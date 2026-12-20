@@ -18,11 +18,18 @@ import {
   type Pose,
   type Side,
   type ToolPayload,
+  type Magnet,
   type Space,
   type View,
 } from "./api";
 const DEG = 180 / Math.PI;
 const TCP_STORAGE_KEY = "unitree.tcp.v1";
+const magnetKey = (side: Side) => `unitree.magnet.v1:${side}`;
+const polarities = ["+X", "−X", "+Y", "−Y", "+Z", "−Z"].map((label, index) => {
+  const axis: [number, number, number] = [0, 0, 0];
+  axis[Math.floor(index / 2)] = index % 2 ? -1 : 1;
+  return { label, axis };
+});
 const payloadKey = (side: Side) => `unitree.payload.v1:${side}`;
 const BARE_TOOL: ToolPayload = { mass_kg: 0, center_of_mass_m: [0, 0, 0] };
 function readSavedPayload(side: Side): ToolPayload | null {
@@ -134,6 +141,7 @@ export default function App() {
     pose: Pose;
     payload: ToolPayload;
     restored: boolean;
+    axis: Magnet["axis_tcp"] | null;
   } | null>(null);
   const tcpApplying = useRef(false);
   const [tcpError, setTcpError] = useState("");
@@ -516,7 +524,16 @@ export default function App() {
   };
   const openTcp = () => {
     const saved = !s.tcp_transform || tcpAtLink7 ? readSavedTcp() : null;
-    const pose = saved ?? s.tcp_transform ?? LINK7_TCP;
+    let profile: { pose: Pose; magnet: Magnet } | null = null;
+    if (!s.tcp_transform || tcpAtLink7) {
+      try {
+        profile = JSON.parse(localStorage.getItem(magnetKey(s.side)) ?? "null");
+      } catch {
+        profile = null;
+      }
+    }
+    const magnet = s.magnet ?? profile?.magnet;
+    const pose = profile?.pose ?? saved ?? s.tcp_transform ?? LINK7_TCP;
     const activePayload = s.tool_payload ?? BARE_TOOL;
     const savedPayload =
       activePayload.mass_kg === 0 ? readSavedPayload(s.side) : null;
@@ -527,12 +544,15 @@ export default function App() {
         ...rpy(pose.rotation),
         payload.mass_kg,
         ...payload.center_of_mass_m.map((value) => value * 1000),
+        magnet ? magnet.diameter_m * 1000 : 30,
+        magnet ? magnet.length_m * 1000 : 30,
       ].map(String),
     );
     setTcpDraft({
       pose,
       payload,
-      restored: saved !== null || savedPayload !== null,
+      restored: saved !== null || savedPayload !== null || !!profile,
+      axis: magnet?.axis_tcp ?? null,
     });
     setTcpError("");
   };
@@ -542,9 +562,10 @@ export default function App() {
       tcpApplying.current = true;
       setTcpError("");
       try {
-        const values = tcpFields.map(Number);
+        const fields = tcpDraft.axis ? tcpFields : tcpFields.slice(0, 10);
+        const values = fields.map(Number);
         if (
-          tcpFields.some((v) => v.trim() === "") ||
+          fields.some((v) => v.trim() === "") ||
           values.some((v) => !Number.isFinite(v))
         )
           throw new Error("请输入有效的 TCP 数值");
@@ -574,6 +595,13 @@ export default function App() {
           value === originalTranslation[axis] * 1000
             ? originalTranslation[axis]
             : value / 1000;
+        const magnet: Magnet | null = tcpDraft.axis
+          ? {
+              diameter_m: values[10] / 1000,
+              length_m: values[11] / 1000,
+              axis_tcp: tcpDraft.axis,
+            }
+          : null;
         const applied = await api.configureTcp(
           {
             translation: [metres(x, 0), metres(y, 1), metres(z, 2)],
@@ -581,11 +609,19 @@ export default function App() {
               ? originalRotation
               : quaternion(angles),
           },
-          payloadChanged ? payload : undefined,
+          payloadChanged || magnet || s.magnet ? payload : undefined,
+          magnet,
         );
         setTcpDraft(null);
         try {
-          localStorage.setItem(TCP_STORAGE_KEY, JSON.stringify(applied));
+          if (magnet)
+            localStorage.setItem(
+              magnetKey(s.side),
+              JSON.stringify({ pose: applied, magnet }),
+            );
+          else localStorage.removeItem(magnetKey(s.side));
+          if (!magnet)
+            localStorage.setItem(TCP_STORAGE_KEY, JSON.stringify(applied));
           localStorage.setItem(payloadKey(s.side), JSON.stringify(payload));
         } catch {
           api.fail(new Error("TCP 已应用，无法保存到本机。"));
@@ -907,17 +943,21 @@ export default function App() {
               joints={s.joints}
               valid={valid}
               source={source}
+              magnet={s.magnet}
+              tcp={s.tcp}
             />
           </div>
           <PanelDivider {...layout.divider("tcp")} />
           <div className="panel tcp-panel" id="tcp-panel">
             <div className="panel-heading">
               <h2>
-                {s.tcp_configured
-                  ? tcpAtLink7
-                    ? "TCP 坐标（Link7 法兰）"
-                    : "TCP 坐标"
-                  : "末端坐标（Link7）"}
+                {s.magnet
+                  ? "永磁体中心（TCP）"
+                  : s.tcp_configured
+                    ? tcpAtLink7
+                      ? "TCP 坐标（Link7 法兰）"
+                      : "TCP 坐标"
+                    : "末端坐标（Link7）"}
               </h2>
               <button
                 disabled={!deviceWritable || !!s.action}
@@ -1310,11 +1350,54 @@ export default function App() {
               }}
             >
               <p className="dialog-hint">
-                {tcpDraft.restored
-                  ? "已填入上次应用的工具设置。"
-                  : "默认使用 Link7 法兰。输入工具相对法兰的偏移。"}
+                {tcpDraft.axis
+                  ? "XYZ 为 Link7 原点到磁心的实测偏移，磁化正向使用 TCP 坐标。"
+                  : tcpDraft.restored
+                    ? "已填入上次应用的工具设置。"
+                    : "默认使用 Link7 法兰。输入工具相对法兰的偏移。"}
               </p>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={!!tcpDraft.axis}
+                  disabled={busy}
+                  onChange={(e) =>
+                    setTcpDraft({
+                      ...tcpDraft,
+                      axis: e.target.checked ? [0, 1, 0] : null,
+                    })
+                  }
+                />{" "}
+                永磁体中心作为 TCP
+              </label>
               <div className="tcp-fields">{["X", "Y", "Z"].map(tcpField)}</div>
+              {tcpDraft.axis && (
+                <div className="tcp-fields">
+                  {tcpField("直径", 10)}
+                  {tcpField("长度", 11)}
+                  <label>
+                    磁化正向
+                    <select
+                      disabled={busy}
+                      value={tcpDraft.axis.join(",")}
+                      onChange={(e) =>
+                        setTcpDraft({
+                          ...tcpDraft,
+                          axis: polarities.find(
+                            (p) => p.axis.join(",") === e.target.value,
+                          )!.axis,
+                        })
+                      }
+                    >
+                      {polarities.map((p) => (
+                        <option key={p.label} value={p.axis.join(",")}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              )}
               <details className="tcp-rotation">
                 <summary>旋转（Rx、Ry、Rz）</summary>
                 <div className="tcp-fields">

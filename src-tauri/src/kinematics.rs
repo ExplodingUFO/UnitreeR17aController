@@ -22,6 +22,25 @@ pub struct Pose {
 
 pub type TcpTransform = Pose;
 
+/// The active TCP is the geometric centre. Shape is independent of payload mass.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Magnet {
+    pub diameter_m: f64,
+    pub length_m: f64,
+    pub axis_tcp: [f64; 3],
+}
+
+impl Magnet {
+    pub fn normalized(mut self) -> Result<Self, String> {
+        let axis = Vector3::from(self.axis_tcp);
+        if !(self.diameter_m > 0. && self.length_m > 0. && axis.norm() > 0.) {
+            return Err("磁体尺寸须为正，轴向不能为空".into());
+        }
+        self.axis_tcp = axis.normalize().into();
+        Ok(self)
+    }
+}
+
 /// Attached tool mass and center of mass in the URDF Link7 frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

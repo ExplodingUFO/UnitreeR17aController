@@ -31,6 +31,7 @@ impl ArmHandle {
                 .clone()
                 .ok_or_else(|| ApiError::new("model_error", "缺少机械臂模型"))?,
             tool: s.tcp_transform.unwrap_or_else(Pose::identity),
+            magnet: s.magnet,
         };
         let positions = s
             .bench
@@ -165,6 +166,12 @@ impl Core {
                     lease.bench_client = Some(client);
                     lease.expires = now + TTL;
                 }
+            }
+            Command::Magnet(_) => {
+                return Err(ApiError::new(
+                    "desktop_tool",
+                    "请在机械臂的设置 TCP 中标定磁心",
+                ));
             }
             Command::Stop => {
                 self.apply("", Operation::Stop, now, now)?;

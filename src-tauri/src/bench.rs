@@ -7,7 +7,7 @@ mod tests;
 
 use crate::{
     arm::{ApiError, ArmHandle},
-    kinematics::{Kinematics, Pose, TcpPosePath},
+    kinematics::{Kinematics, Magnet, Pose, TcpPosePath},
 };
 use axum::{
     Json, Router,
@@ -43,6 +43,7 @@ pub(crate) enum Target {
 
 pub(crate) enum Command {
     Control(Action),
+    Magnet(sim::Tool),
     Move {
         id: String,
         target: Target,
@@ -90,6 +91,8 @@ struct Geometry {
     positions: Joints,
     tcp: Pose,
     links: [[f64; 3]; 9],
+    tcp_transform: Pose,
+    magnet: Option<Magnet>,
 }
 
 #[derive(Default, Clone, Serialize)]
@@ -115,6 +118,7 @@ pub(crate) struct Model {
     pub side: String,
     pub arm: Arc<Kinematics>,
     pub tool: Pose,
+    pub magnet: Option<Magnet>,
 }
 
 fn geometry_error(message: String) -> ApiError {
@@ -135,6 +139,8 @@ impl Model {
             positions,
             tcp,
             links,
+            tcp_transform: self.tool,
+            magnet: self.magnet,
         })
     }
 
@@ -252,6 +258,7 @@ fn routes(backend: Backend) -> Router {
         .merge(models::routes())
         .route("/state", get(state))
         .route("/preview", post(preview))
+        .route("/magnet", post(configure_magnet))
         .route("/control", post(control))
         .route("/move", post(start_move))
         .route("/stop", post(stop))
@@ -303,6 +310,17 @@ async fn state(State(backend): State<Backend>) -> Result<Response, ApiError> {
         source: if simulation { "simulator" } else { "feedback" },
     })
     .into_response())
+}
+
+async fn configure_magnet(
+    State(backend): State<Backend>,
+    headers: HeaderMap,
+    request: Result<Json<sim::Tool>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    backend
+        .submit(headers, Command::Magnet(body(request)?))
+        .await?;
+    Ok(Json(json!({})))
 }
 
 async fn preview(

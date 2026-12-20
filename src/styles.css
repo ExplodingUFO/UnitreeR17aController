@@ -1864,6 +1864,17 @@ summary:focus-visible {
   border-radius: 4px;
   background: var(--color-panel);
 }
+.tcp-dialog form > label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 16px 0;
+}
+.tcp-dialog input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+}
 .tcp-fields {
   padding: 16px;
   display: grid;

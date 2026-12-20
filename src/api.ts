@@ -32,6 +32,11 @@ export interface Pose {
   translation: [number, number, number];
   rotation: [number, number, number, number];
 }
+export interface Magnet {
+  diameter_m: number;
+  length_m: number;
+  axis_tcp: [number, number, number];
+}
 export interface ToolPayload {
   mass_kg: number;
   center_of_mass_m: [number, number, number];
@@ -703,6 +708,7 @@ export interface Snapshot {
   joints: Joint[];
   tcp: Pose | null;
   tcp_transform: Pose | null;
+  magnet?: Magnet | null;
   tcp_configured: boolean;
   tool_payload?: ToolPayload;
   jog_singularity_scale?: number;
@@ -1477,13 +1483,17 @@ class DesktopApi {
       throw error;
     }
   }
-  async configureTcp(tcp: Pose, payload?: ToolPayload): Promise<Pose> {
+  async configureTcp(
+    tcp: Pose,
+    payload?: ToolPayload,
+    magnet?: Magnet | null,
+  ): Promise<Pose> {
     const { snapshot, connectionEpoch } = this.view;
     const requestId = crypto.randomUUID();
     const kind = payload ? "configure_tool" : "configure_tcp";
     const ack = await this.command(
       kind,
-      payload ? { tcp, tool_payload: payload } : { tcp },
+      payload ? { tcp, tool_payload: payload, magnet } : { tcp },
       requestId,
       snapshot.generation,
     );
@@ -1512,6 +1522,9 @@ class DesktopApi {
             return;
           }
           if (
+            (magnet &&
+              (view.snapshot.magnet?.diameter_m !== magnet.diameter_m ||
+                view.snapshot.magnet?.length_m !== magnet.length_m)) ||
             !tcp_configured ||
             !tcp_transform ||
             (payload &&

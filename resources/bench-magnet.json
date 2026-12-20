@@ -1,0 +1,8 @@
+{
+  "center_link7_m": [0, -0.062736, 0],
+  "magnet": {
+    "diameter_m": 0.030,
+    "length_m": 0.030,
+    "axis_tcp": [0, 1, 0]
+  }
+}

@@ -10,7 +10,22 @@ cargo build --locked
 ./target/debug/unitree-r17a-controller --bench-sim 8188
 ```
 
-进程只监听 IPv4 回环地址。端口设为 0 时由系统分配，启动时打印地址。模拟器只提供 Bench 接口和模型文件，无需令牌。使用右臂 URDF、零关节角初值和 Link7 原点作为 TCP。模拟状态按单调时钟采样，包含五次时间曲线和租约到期中断，不模拟电机、惯性、碰撞、通信延迟或实际跟踪误差。
+进程只监听 IPv4 回环地址。端口设为 0 时由系统分配，启动时打印地址。模拟器只提供 Bench 接口和模型文件，无需令牌。使用右臂 URDF、零关节角初值和可配置的圆柱永磁体中心作为 TCP。模拟状态按单调时钟采样，包含五次时间曲线和租约到期中断，不模拟电机、惯性、碰撞、通信延迟或实际跟踪误差。
+
+## 磁心工具
+
+仿真初值由 [bench-magnet.json](../resources/bench-magnet.json) 提供。示例圆柱直径 30 mm、长 30 mm，按 Link7 网格的 −Y 端面约 −47.736 mm、磁体贴面且同轴的假设，将中心放在 [0, −62.736, 0] mm。磁化正向示例为 TCP 的 +Y。尺寸与偏移独立设置，改变长度不会自动移动磁心。红色端面朝磁化正向，蓝色朝反向。
+
+在仿真空闲时取得写入权后，可向 `POST /v1/bench/magnet` 写入整份工具参数。更新后释放写入权。设置保存在模拟器工作目录的 `bench-magnet.local.json`，也可通过 `UNITREE_SIM_TOOL` 指向其他文件。
+
+```json
+{
+  "center_link7_m": [0, -0.062736, 0],
+  "magnet": {"diameter_m": 0.03, "length_m": 0.03, "axis_tcp": [0, 1, 0]}
+}
+```
+
+实机从未标定磁心的状态开始。连接后在桌面「设置 TCP」勾选「永磁体中心作为 TCP」，填写 Link7 原点到磁心的实测 XYZ、TCP 相对 Link7 的旋转、直径、长度和 TCP 系磁化方向。负载质量与质心单独设置。每侧保存上一次应用值，重新连接时请检查后应用。实机拒绝模拟器的磁体写入接口。通用工具仍支持无磁体的 TCP。
 
 ## 连接桌面控制器
 
@@ -23,6 +38,7 @@ cargo build --locked
 | 请求 | 写请求 | JSON 请求体 | 成功响应 |
 | --- | --- | --- | --- |
 | GET /state | 否 | 无 | 几何数据、`side`、`simulation`、`source`、`id`、`moving`、`error` |
+| POST /magnet | 是，仅模拟器 | 见磁心工具 | `{}` |
 | POST /preview | 否 | 下述单点或分段目标 | 几何数据 |
 | POST /control | 是 | `{"action":"acquire"}`、`{"action":"renew"}` 或 `{"action":"release"}` | `{}` |
 | POST /move | 是 | `positions` 或 `tcp` 二选一，另加有限正数 `duration_s` | 受理后立即返回 `{"id":"…"}` |
@@ -49,6 +65,8 @@ cargo build --locked
 ## 几何数据与同步预览
 
 `positions` 按 J1 至 J7 排列，单位 rad。`tcp.translation` 为基座坐标系的 xyz，单位 m。`tcp.rotation` 为单位四元数 xyzw。`links` 为 9 个基座坐标系的 xyz 米坐标，依次对应基座原点、7 个关节原点和 TCP。第七关节和未偏移的 TCP 可重合。
+
+状态与预览都返回工具在 Link7 中的位姿 `tcp_transform` 和可选的 `magnet`。有磁体时，`tcp.translation` 已是磁心的基座位置，正逆解和笛卡尔轨迹均使用这一点。只改旋转即可绕磁心转动。磁化方向在基座中等于用 `tcp.rotation` 旋转 `magnet.axis_tcp`。无磁体时 `magnet` 为 null。
 
 预览始终返回 `{positions,tcp,links}`，不提交运动。单点传 `{"positions":[0,0,0,0,0,0,0]}` 可求 FK，传 `{"tcp":…}` 可从当前构型求局部 IK。分段预览同时传入两组关节角、路径比例和模式。
 

@@ -6099,6 +6099,12 @@
               }
             ]
           },
+          "magnet": {
+            "anyOf": [
+              { "$ref": "#/components/schemas/Magnet" },
+              { "type": "null" }
+            ]
+          },
           "tcp_transform": {
             "anyOf": [
               {
@@ -13044,6 +13050,21 @@
           "center_of_mass_m"
         ]
       },
+      "Magnet": {
+        "type": "object",
+        "description": "TCP 原点为永磁体中心，磁化方向在 TCP 坐标系中表达。",
+        "properties": {
+          "diameter_m": { "type": "number", "exclusiveMinimum": 0 },
+          "length_m": { "type": "number", "exclusiveMinimum": 0 },
+          "axis_tcp": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 3,
+            "maxItems": 3
+          }
+        },
+        "required": ["diameter_m", "length_m", "axis_tcp"]
+      },
       "ConfigureToolCommand": {
         "allOf": [
           {
@@ -13055,6 +13076,12 @@
               "kind": {
                 "type": "string",
                 "const": "configure_tool"
+              },
+              "magnet": {
+                "anyOf": [
+                  { "$ref": "#/components/schemas/Magnet" },
+                  { "type": "null" }
+                ]
               },
               "tcp": {
                 "$ref": "#/components/schemas/TcpPose"

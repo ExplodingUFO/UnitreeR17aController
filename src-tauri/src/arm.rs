@@ -11,7 +11,7 @@ use crate::{
     calibration_path::{Playback, PlaybackPhase},
     journal::{Journal, JournalStats, TraceData},
     kinematics::{
-        self, CartesianPath, CartesianPlanning, Frame, HoldPose, Kinematics, LocalTarget,
+        self, CartesianPath, CartesianPlanning, Frame, HoldPose, Kinematics, LocalTarget, Magnet,
         MotionLimits, Pose, SmoothingState, StepInput, TcpPosePath, ToolPayload,
     },
     protocol::{
@@ -136,6 +136,7 @@ pub struct Snapshot {
     pub joints: Vec<JointSnapshot>,
     pub tcp: Option<Pose>,
     pub tcp_transform: Option<Pose>,
+    pub magnet: Option<Magnet>,
     pub tcp_configured: bool,
     pub tool_payload: ToolPayload,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -223,6 +224,7 @@ pub enum Operation {
     },
     ConfigureTool {
         tcp: Pose,
+        magnet: Option<Magnet>,
         tool_payload: ToolPayload,
     },
     ConfigureServo {
@@ -792,6 +794,7 @@ struct Core {
     stop_path: Option<CartesianPath>,
     pending_stop: Option<(u64, StopHandoff)>,
     tcp: Option<Pose>,
+    magnet: Option<Magnet>,
     tool_payload: ToolPayload,
     payload_transition: Option<(Instant, ToolPayload)>,
     jog_singularity_scale: Option<f64>,
@@ -866,6 +869,7 @@ impl Core {
             stop_path: None,
             pending_stop: None,
             tcp: None,
+            magnet: None,
             tool_payload: ToolPayload::default(),
             payload_transition: None,
             jog_singularity_scale: None,
@@ -1470,6 +1474,7 @@ impl Core {
                 )
                 .map_err(|e| ApiError::new("connect_failed", e))?;
                 if self.side != side {
+                    self.magnet = None;
                     self.tool_payload = ToolPayload::default();
                 }
                 self.payload_transition = None;
@@ -1556,9 +1561,27 @@ impl Core {
                 self.clear_pending = [true; 7];
                 self.clear_request = Some((id.into(), now));
             }
-            Operation::ConfigureTcp { tcp } => self.configure_tool(tcp, None, now)?,
-            Operation::ConfigureTool { tcp, tool_payload } => {
+            Operation::ConfigureTcp { tcp } => {
+                self.configure_tool(tcp, None, now)?;
+                self.magnet = None;
+            }
+            Operation::ConfigureTool {
+                tcp,
+                tool_payload,
+                magnet,
+            } => {
+                if magnet.is_some() && tcp.translation == [0.; 3] {
+                    return Err(ApiError::new(
+                        "magnet_offset",
+                        "请填写 Link7 到磁心的实测偏移",
+                    ));
+                }
+                let magnet = magnet
+                    .map(Magnet::normalized)
+                    .transpose()
+                    .map_err(|e| ApiError::new("invalid_magnet", e))?;
                 self.configure_tool(tcp, Some(tool_payload), now)?;
+                self.magnet = magnet;
             }
             Operation::ConfigureServo { config } => {
                 if self.bus.is_none()
@@ -5178,6 +5201,7 @@ impl Core {
             joints,
             tcp,
             tcp_transform: self.tcp,
+            magnet: self.magnet,
             tcp_configured: self.tcp.is_some(),
             tool_payload: self.tool_payload,
             jog_singularity_scale: self
@@ -12133,6 +12157,7 @@ mod tests {
             Operation::ConfigureTool {
                 tcp,
                 tool_payload: payload,
+                magnet: None,
             },
             now,
             now,
@@ -12158,6 +12183,7 @@ mod tests {
             Operation::ConfigureTool {
                 tcp,
                 tool_payload: replacement,
+                magnet: None,
             },
             middle,
             middle,
@@ -12188,6 +12214,7 @@ mod tests {
                 "invalid",
                 Operation::ConfigureTool {
                     tcp,
+                    magnet: None,
                     tool_payload: ToolPayload {
                         mass_kg: -0.1,
                         ..ToolPayload::default()

@@ -55,11 +55,65 @@ async fn request(req: reqwest::RequestBuilder, expected: StatusCode) -> Value {
 }
 
 #[tokio::test]
+async fn simulator_magnet_changes_fk_and_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tool.json");
+    let client = Client::new();
+    let magnet = json!({"diameter_m":0.04,"length_m":0.024,"axis_tcp":[0.,-1.,0.]});
+    let offset = json!([0., -0.059736, 0.]);
+    for first_run in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1/bench", listener.local_addr().unwrap());
+        let app = sim::router(Some(path.clone())).unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let get = || request(client.get(format!("{base}/state")), StatusCode::OK);
+        if first_run {
+            let initial = get().await;
+            let write = |route: &str, body: Value| {
+                client
+                    .post(format!("{base}/{route}"))
+                    .header("X-Bench-Client", "test")
+                    .json(&body)
+            };
+            request(
+                write("control", json!({"action":"acquire"})),
+                StatusCode::OK,
+            )
+            .await;
+            request(
+                write("magnet", json!({"center_link7_m":offset,"magnet":magnet})),
+                StatusCode::OK,
+            )
+            .await;
+            let changed = get().await;
+            assert_eq!(changed["positions"], initial["positions"]);
+            assert_ne!(changed["tcp"], initial["tcp"]);
+        }
+        let state = get().await;
+        assert_eq!(state["magnet"], magnet);
+        assert_eq!(state["tcp_transform"]["translation"], offset);
+        let preview = request(
+            client
+                .post(format!("{base}/preview"))
+                .json(&json!({"positions":state["positions"]})),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(preview["tcp"], state["tcp"]);
+        assert_eq!(preview["magnet"], magnet);
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn simulator_http_motion_lease_preview_and_stop() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1/bench", listener.local_addr().unwrap());
-    let task =
-        tokio::spawn(async move { axum::serve(listener, sim::router().unwrap()).await.unwrap() });
+    let task = tokio::spawn(async move {
+        axum::serve(listener, sim::router(None).unwrap())
+            .await
+            .unwrap()
+    });
     let client = Client::new();
     let post = |path: &str, body: Value| client.post(format!("{base}/{path}")).json(&body);
     let write = |path: &str, body: Value| post(path, body).header("X-Bench-Client", "a");
@@ -215,6 +269,35 @@ async fn desktop_bearer_and_shared_writer_on_emulated_board() {
         })
     };
     wait(Phase::Disabled).await.unwrap();
+    let tool = Pose {
+        translation: [0., -0.062736, 0.],
+        ..Pose::identity()
+    };
+    arm.command(CommandRequest {
+        client_id: "bench".into(),
+        lease_id: lease.clone(),
+        generation: arm.snapshot().generation,
+        request_id: "emulated-magnet".into(),
+        operation: Operation::ConfigureTool {
+            tcp: tool,
+            tool_payload: Default::default(),
+            magnet: Some(Magnet {
+                diameter_m: 0.03,
+                length_m: 0.03,
+                axis_tcp: [0., 1., 0.],
+            }),
+        },
+    })
+    .unwrap();
+    let mut rx = arm.subscribe();
+    tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|s| s.magnet.is_some()))
+        .await
+        .unwrap()
+        .unwrap();
+    let configured = get().await;
+    assert_eq!(configured["tcp_transform"], json!(tool));
+    assert_eq!(configured["magnet"]["diameter_m"], 0.03);
+    assert_ne!(configured["tcp"]["translation"], configured["links"][7]);
     arm.command(CommandRequest {
         client_id: "bench".into(),
         lease_id: lease.clone(),
@@ -341,6 +424,9 @@ async fn missing_feedback_is_not_a_simulated_pose_or_a_confirmed_stop() {
 #[test]
 fn linear_j1_chord_from_zero_respects_bounds_and_controller_tolerance() {
     let mut sim = sim::Simulator::new().unwrap();
+    // Keep this regression on the original bare flange.
+    sim.model.tool = Pose::identity();
+    sim.model.magnet = None;
     let start = Instant::now();
     let (model, _, _) = sim.read(start);
     let end = [0.06, 0., 0., 0., 0., 0., 0.];
@@ -440,4 +526,45 @@ async fn verify_models(client: &Client, base: &str, desktop: bool) {
     ] {
         request(get(invalid), StatusCode::NOT_FOUND).await;
     }
+}
+
+#[test]
+fn magnet_motion_tracks_the_tool_centre_and_rotates_around_it() {
+    let sim = sim::Simulator::new().unwrap();
+    let model = &sim.model;
+    let q = [0.15, 0.65, 0.25, 1.45, 0., 0., 0.];
+    let start = model.geometry(q).unwrap();
+    let magnet = start.magnet.unwrap();
+    assert_eq!(magnet.diameter_m, 0.03);
+    let flange = model.arm.fk(&q, &Pose::identity()).unwrap();
+    let radius = |a: [f64; 3], b: [f64; 3]| {
+        nalgebra::Vector3::from(a).metric_distance(&nalgebra::Vector3::from(b))
+    };
+    assert!((radius(flange.translation, start.tcp.translation) - 0.062736).abs() < 1e-9);
+    for axis in 0..3 {
+        for sign in [-1., 1.] {
+            let mut target = start.tcp;
+            target.translation[axis] += sign * 0.001;
+            let actual = model.geometry(model.solve(q, target).unwrap()).unwrap();
+            assert!(radius(actual.tcp.translation, target.translation) < 1e-6);
+        }
+    }
+    let mut goal = start.tcp;
+    let [x, y, z, w] = goal.rotation;
+    let rot = nalgebra::UnitQuaternion::from_axis_angle(&nalgebra::Vector3::z_axis(), 0.02)
+        * nalgebra::UnitQuaternion::new_normalize(nalgebra::Quaternion::new(w, x, y, z));
+    goal.rotation = rot.coords.into();
+    let end = model.solve(q, goal).unwrap();
+    let path = model.path(q, goal).unwrap();
+    let mut max_error: f64 = 0.;
+    for step in 0..=20 {
+        let sample = model
+            .linear_sample(q, end, path, step as f64 / 20.)
+            .unwrap();
+        let frame = model.geometry(sample).unwrap();
+        max_error = max_error.max(radius(frame.tcp.translation, start.tcp.translation));
+        assert!(max_error < 1e-6);
+    }
+    assert!(radius(model.geometry(end).unwrap().links[7], start.links[7]) > 0.0005);
+    println!("rotation centre max error (m) {max_error}");
 }

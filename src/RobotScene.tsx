@@ -8,6 +8,8 @@ import URDFLoader, { type URDFRobot } from "urdf-loader";
 import type {
   CalibrationPreview,
   Joint,
+  Magnet,
+  Pose,
   PreviewPoint,
   Side,
   TeachingPreview,
@@ -33,6 +35,8 @@ interface Props {
   joints: Joint[];
   valid: boolean;
   source: string;
+  magnet?: Magnet | null;
+  tcp?: Pose | null;
   preview?: CalibrationPreview | TeachingPreview | null;
   previewProgress?: number;
   previewStage?: PreviewStage;
@@ -105,6 +109,8 @@ export default function RobotScene({
   joints,
   valid,
   source,
+  magnet,
+  tcp,
   preview: suppliedPreview,
   previewProgress = 0,
   previewStage = "cartesian:0",
@@ -122,6 +128,8 @@ export default function RobotScene({
   const [showBox, setShowBox] = useState(false);
   const [cameraView, setCameraView] = useState<CameraView>("orbit");
   const current = useRef({
+    magnet,
+    tcp,
     joints,
     valid,
     preview,
@@ -131,6 +139,8 @@ export default function RobotScene({
     showBox,
   });
   current.current = {
+    magnet,
+    tcp,
     joints,
     valid,
     preview,
@@ -174,6 +184,16 @@ export default function RobotScene({
     const referenceColor = themeColor("--scene-model-reference");
     const plannedColor = new THREE.Color(0x7ceaff);
     const scene = new THREE.Scene();
+    const cylinder = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.5, 0.5, 1, 48),
+      [0xbd8951, 0xd94038, 0x276dcc].map(
+        (color) => new THREE.MeshStandardMaterial({ color }),
+      ),
+    );
+    const up = new THREE.Vector3(0, 1, 0),
+      axis = new THREE.Vector3(),
+      rotation = new THREE.Quaternion();
+    scene.add(cylinder);
     const overlay = new THREE.Group();
     scene.add(overlay);
     scene.background = themeColor("--scene-background");
@@ -745,6 +765,20 @@ export default function RobotScene({
                 );
             });
         });
+      }
+      const { tcp, magnet } = state;
+      cylinder.visible = !!(state.valid && magnet && tcp);
+      if (cylinder.visible && magnet && tcp) {
+        cylinder.scale.set(
+          magnet.diameter_m,
+          magnet.length_m,
+          magnet.diameter_m,
+        );
+        cylinder.position.fromArray(tcp.translation);
+        axis
+          .fromArray(magnet.axis_tcp)
+          .applyQuaternion(rotation.fromArray(tcp.rotation));
+        cylinder.quaternion.setFromUnitVectors(up, axis);
       }
       controls.update();
       camera.updateMatrixWorld();
