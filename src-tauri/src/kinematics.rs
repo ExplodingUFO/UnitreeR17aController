@@ -76,7 +76,17 @@ pub struct MotionLimits {
 
 #[derive(Clone, Debug)]
 pub enum LocalTarget {
-    Velocity { twist: [f64; 6], frame: Frame },
+    /// Base-frame path velocity, secondary joint velocity and the ratio
+    /// between the next quintic speed extremum and this tick's path speed.
+    Tracking {
+        twist: [f64; 6],
+        posture: [f64; 7],
+        next_rate_ratio: f64,
+    },
+    Velocity {
+        twist: [f64; 6],
+        frame: Frame,
+    },
     Pose(Pose),
 }
 
@@ -162,6 +172,20 @@ impl TcpPosePath {
             return Ok(self.goal);
         }
         offset_pose(&self.start, self.delta.map(|v| v * progress), Frame::Base)
+    }
+
+    /// Tangent of the base-frame translation and rotation-vector path plus
+    /// feedback against the reference at the beginning of this control tick.
+    pub(crate) fn tracking_twist(
+        self,
+        reference: &Pose,
+        previous_progress: f64,
+        rate: f64,
+    ) -> Result<[f64; 6], String> {
+        let error = pose_error(reference, &self.pose(previous_progress)?);
+        Ok(std::array::from_fn(|i| {
+            self.delta[i] * rate + POSE_GAIN * error[i]
+        }))
     }
 
     pub(crate) fn at_goal(self, pose: &Pose) -> bool {
@@ -701,6 +725,35 @@ impl Kinematics {
         }))
     }
 
+    /// A secondary posture objective only. The TCP path remains the primary
+    /// task and the per-tick position and derivative windows still apply.
+    pub(crate) fn tcp_posture_target(
+        &self,
+        anchor: &[f64; 7],
+        tcp: &Pose,
+        goal: &Pose,
+        delta: [f64; 7],
+    ) -> Result<[f64; 7], String> {
+        let bounds = self.continuation_bounds(anchor)?;
+        let predicted = std::array::from_fn(|i| anchor[i] + delta[i]);
+        if (0..7).all(|i| (bounds.lower[i]..=bounds.upper[i]).contains(&predicted[i])) {
+            return Ok(predicted);
+        }
+
+        // Waiting until a joint has to brake can leave too little time to
+        // redistribute motion through the redundant axis. Prefer a solution
+        // with room for tracking error, without excluding the original bounds.
+        let mut inset = bounds;
+        for i in 0..7 {
+            let margin = delta[i].abs() * 0.04;
+            inset.lower[i] = (bounds.lower[i] + margin).min(anchor[i]);
+            inset.upper[i] = (bounds.upper[i] - margin).max(anchor[i]);
+        }
+        let radius = 2.0 * delta.into_iter().map(f64::abs).fold(0.0, f64::max);
+        self.continue_pose(anchor, tcp, goal, radius, inset)
+            .or_else(|_| self.continue_pose(anchor, tcp, goal, radius, bounds))
+    }
+
     /// Static gravity torque in URDF joint coordinates, using the same link
     /// inertials as the official R1-7A model. Positive values are the torque
     /// the actuator must apply to hold the commanded configuration.
@@ -827,6 +880,7 @@ impl Kinematics {
             _ => None,
         };
         let mut desired = match target {
+            LocalTarget::Tracking { twist, .. } => Twist::from(twist),
             LocalTarget::Velocity { twist, frame } => {
                 if !twist.iter().all(|v| v.is_finite()) {
                     return Err("non-finite target twist".into());
@@ -1216,6 +1270,8 @@ impl Kinematics {
             .and_then(|p| p.guide);
         let (desired, posture) = if state.stopping {
             self.braking_reference(input, current, jacobian, desired, raw, damping)?
+        } else if let LocalTarget::Tracking { posture, .. } = input.target {
+            (desired, SVector::from(posture))
         } else if let Some(jog) = jog {
             (desired + (jog.scale - 1.0) * jog.command, jog.posture)
         } else {
@@ -1288,10 +1344,19 @@ impl Kinematics {
                 .cholesky()
                 .ok_or("Cartesian objective factorization failed")?
                 .solve(&(-g));
+            // A tracking velocity is time-varying. Approach the next velocity
+            // extremum (peak, then rest) with zero acceleration, while the QP
+            // still targets the instantaneous path tangent.
+            let ratio = match input.target {
+                LocalTarget::Tracking {
+                    next_rate_ratio, ..
+                } => next_rate_ratio,
+                _ => 1.0,
+            };
             trajectory::approach_velocity_target(
                 &mut window,
                 input.previous_velocity,
-                std::array::from_fn(|i| unconstrained[i]),
+                std::array::from_fn(|i| unconstrained[i] * ratio),
                 speeds,
                 state.jerk,
                 dt,

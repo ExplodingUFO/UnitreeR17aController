@@ -3368,10 +3368,21 @@ impl Core {
             .cartesian_speed_limits(&anchor, &tcp, self.joint_speeds())
             .map_err(|e| ApiError::new("kinematics", e))?;
         let (linear, angular) = path.distances();
+        let delta = model
+            .local_displacement(&anchor, &tcp, &path.goal)
+            .map_err(|e| ApiError::new("kinematics", e))?;
+        let target = model
+            .tcp_posture_target(&anchor, &tcp, &path.goal, delta)
+            .map_err(|e| ApiError::new("tcp_unreachable", e))?;
+        // Never shorten the original Jacobian estimate when redistributing
+        // motion near a joint boundary.
+        let distance = (0..7)
+            .map(|i| delta[i].abs().max((target[i] - anchor[i]).abs()))
+            .fold(0., f64::max);
         // The quintic progress curve's peak rate is 1.875 times its average.
         let duration = duration_s
             .max(1.875 * (linear / linear_cap).max(angular / angular_cap))
-            .max(self.cartesian_step_duration(anchor, &tcp, &path.goal, 0.0, 1.0)?);
+            .max(self.joint_travel_duration(distance));
         if !duration.is_finite() {
             return Err(ApiError::new("invalid_duration", "TCP 轨迹时长无效"));
         }
@@ -3397,7 +3408,7 @@ impl Core {
             started: now,
             duration,
             initial: anchor,
-            target: anchor,
+            target,
             initial_pose: Some(start),
             path_origin: None,
             target_pose: Some(path.goal),
@@ -3534,16 +3545,20 @@ impl Core {
             .local_displacement(&anchor, tcp, goal)
             .map_err(|e| ApiError::new("kinematics", e))?;
         let distance = displacement.into_iter().map(f64::abs).fold(0.0, f64::max);
+        Ok((1.5 * amount / speed).max(self.joint_travel_duration(distance)))
+    }
+
+    fn joint_travel_duration(&self, distance: f64) -> f64 {
         let joint_speed = self
             .joint_speeds()
             .into_iter()
             .fold(f64::INFINITY, f64::min);
-        Ok((1.5 * amount / speed).max(trajectory::segment_duration(
+        trajectory::segment_duration(
             distance,
             joint_speed,
             self.motion_tuning.acceleration,
             self.motion_tuning.jerk,
-        )))
+        )
     }
     fn check_positions(&self, q: &[f64; 7]) -> Result<(), ApiError> {
         // Absolute travel is bounded by the arm's physical stops. URDF limits
@@ -4214,13 +4229,30 @@ impl Core {
             return Ok(());
         }
 
-        let progress = trajectory::quintic_progress(t);
-        let target = path
-            .pose(progress)
-            .map_err(|e| ApiError::new("kinematics", e))?;
+        let target = if t < 1.0 {
+            // integrate() advances by dq * dt. Use the actual progress over
+            // this interval, including the partial first tick after acceptance.
+            let previous_progress = trajectory::quintic_progress(t - dt / motion.duration);
+            let rate = (trajectory::quintic_progress(t) - previous_progress) / dt;
+            let next_rate_ratio = if t < 0.5 && rate > 0.0 {
+                1.875 / (motion.duration * rate)
+            } else {
+                0.0
+            };
+            let twist = path
+                .tracking_twist(&reference_pose, previous_progress, rate)
+                .map_err(|e| ApiError::new("kinematics", e))?;
+            let posture = std::array::from_fn(|i| (motion.target[i] - motion.initial[i]) * rate);
+            LocalTarget::Tracking {
+                twist,
+                posture,
+                next_rate_ratio,
+            }
+        } else {
+            LocalTarget::Pose(path.goal)
+        };
         let previous = self.reference;
-        // Use the full pose for the arrival controller as well as the traverse.
-        self.commit_cartesian(LocalTarget::Pose(target), None, measured, dt, t >= 1.0)
+        self.commit_cartesian(target, None, measured, dt, t >= 1.0)
             .map_err(|e| ApiError::new("kinematics", e))?;
         if t >= 1.0 && !at_goal && (0..7).all(|i| (self.reference[i] - previous[i]).abs() <= 1e-12)
         {
@@ -5944,6 +5976,131 @@ mod tests {
         let journal = Journal::start(directory.path().join("events.sqlite3")).unwrap();
         (Core::new(journal), directory)
     }
+
+    #[test]
+    fn move_tcp_tracks_quintic_and_requires_new_feedback_after_stationary_send() {
+        let start = Instant::now();
+        let (mut core, _directory) = observed_core(start);
+        core.enabled = true;
+        core.tcp = Some(Pose {
+            translation: [0.013, -0.004, 0.018],
+            rotation: [0., 0., 0., 1.],
+        });
+        core.reference = [0.3, 0.7, 1.1, 0.9, -0.4, 0.2, -0.3];
+        follow_reference(&mut core, start);
+        let (bus, sent) = BusHandle::test_idle_bus();
+        core.bus = Some(bus);
+        let from = core
+            .model
+            .as_ref()
+            .unwrap()
+            .fk(&core.reference, &core.tcp.unwrap())
+            .unwrap();
+        let goal =
+            kinematics::offset_pose(&from, [-0.0002, 0., 0., 0., 0.008, 0.], Frame::Base).unwrap();
+        let mut now = check_tcp_traverse(&mut core, goal, start);
+
+        // At rest alone is insufficient. A completed send with only old
+        // feedback must still leave the request active.
+        sent.record(Some(SentReference {
+            at: now,
+            completed_at: now,
+            generation: core.generation,
+            epoch: core.reference_version,
+            q: core.reference,
+            dq: core.velocity,
+            calibration_phase: None,
+            feedforward_effort: [0.; 7],
+            fallback_hold: false,
+        }));
+        now += CONTROL_PERIOD;
+        core.advance(now, 0.01);
+        assert!(core.motion.is_some());
+        now += CONTROL_PERIOD;
+        follow_reference(&mut core, now);
+        core.advance(now, 0.01);
+        assert_eq!(core.results.front().unwrap().code, "tcp_reached");
+    }
+
+    #[test]
+    fn move_tcp_redistributes_motion_before_joint_five_runs_out_of_travel() {
+        // Reproduced from the emulated right arm at fresh-hand dispatch 11.
+        let start = Instant::now();
+        let (mut core, _directory) = observed_core(start);
+        core.enabled = true;
+        let tcp = Pose {
+            translation: [0.013, -0.004, 0.018],
+            rotation: [0., 0., 0., 1.],
+        };
+        core.tcp = Some(tcp);
+        core.reference = [
+            0.26717395752920836,
+            0.4173207057550635,
+            0.8044002873919224,
+            0.5350503591129103,
+            2.1859204296052073,
+            0.27084839740949357,
+            0.4091519800199203,
+        ];
+        let goal = Pose {
+            translation: [0.13219928436663808, -0.0693990949725107, 0.2541804733874025],
+            rotation: [
+                -0.1622021197218536,
+                0.041403358838661405,
+                0.13232568122549443,
+                -0.9769678338219858,
+            ],
+        };
+        follow_reference(&mut core, start);
+        let model = core.model.as_ref().unwrap();
+        let delta = model
+            .local_displacement(&core.reference, &tcp, &goal)
+            .unwrap();
+        let upper = model.position_limits().1[4];
+        assert!(core.reference[4] + delta[4] > upper);
+        check_tcp_traverse(&mut core, goal, start);
+        assert!(core.reference[4] < upper);
+    }
+
+    fn check_tcp_traverse(core: &mut Core, goal: Pose, start: Instant) -> Instant {
+        core.port = Some("memory-only".into());
+        core.begin_move_tcp("test", goal, 0.02, start).unwrap();
+        let motion = core.motion.as_ref().unwrap();
+        let duration = motion.duration;
+        let MotionMode::MoveTcp { path, .. } = motion.mode else {
+            unreachable!()
+        };
+        let mut now = start;
+        for _ in 0..200 {
+            let dt = CONTROL_PERIOD.as_secs_f64();
+            now += CONTROL_PERIOD;
+            follow_reference(core, now);
+            let q = core.reference;
+            let dq = core.velocity;
+            core.advance(now, dt);
+            assert_integrated_dynamics(core, q, dq, dt);
+            assert!(core.jerk.iter().all(|j| j.abs() <= JOINT_JERK + 1e-8));
+            assert!(core.motion.is_some());
+            core.outgoing_reference().sample(now, None).unwrap();
+            let elapsed = (now - start).as_secs_f64();
+            if core.at_rest() && elapsed >= duration {
+                let pose = core
+                    .model
+                    .as_ref()
+                    .unwrap()
+                    .fk(&core.reference, &core.tcp.unwrap())
+                    .unwrap();
+                assert!(path.at_reference_goal(&pose));
+                assert!(
+                    elapsed <= duration + 0.10,
+                    "settled after {elapsed}s for {duration}s profile"
+                );
+                return now;
+            }
+        }
+        panic!("TCP did not settle");
+    }
+
     fn observed_core(at: Instant) -> (Core, tempfile::TempDir) {
         let (mut core, directory) = core();
         let (lower, upper) = core.model.as_ref().unwrap().position_limits();

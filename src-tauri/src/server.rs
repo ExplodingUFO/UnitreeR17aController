@@ -2200,6 +2200,27 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn move_tcp_http_uses_emulated_wire_feedback_for_completion_and_stop() {
+        exercise_tcp(TcpCase::CompletionAndStop).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn move_tcp_emulated_short_cycles() {
+        exercise_tcp(TcpCase::ShortSteps).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "long offline replay of 58 accumulated TCP targets and the following pre-move"]
+    async fn move_tcp_emulated_accumulated_targets() {
+        exercise_tcp(TcpCase::Accumulated).await;
+    }
+
+    enum TcpCase {
+        CompletionAndStop,
+        ShortSteps,
+        Accumulated,
+    }
+
+    async fn exercise_tcp(case: TcpCase) {
         use crate::kinematics::{Frame, Kinematics, Pose, offset_pose, pose_error};
         use serde_json::{Value, json};
 
@@ -2323,9 +2344,17 @@ mod tests {
         });
         let key = &lease["lease_id"];
         let start = wait_state(&state_api, |s| s["phase"] == "disabled").await;
-        let offset = Pose {
-            translation: [0.063, -0.02, 0.09],
-            rotation: [0.0, 0.0, 0.1_f64.sin(), 0.1_f64.cos()],
+        let benchmark = !matches!(case, TcpCase::CompletionAndStop);
+        let offset = if benchmark {
+            Pose {
+                translation: [0.013, -0.004, 0.018],
+                rotation: [0., 0., 0., 1.],
+            }
+        } else {
+            Pose {
+                translation: [0.063, -0.02, 0.09],
+                rotation: [0.0, 0.0, 0.1_f64.sin(), 0.1_f64.cos()],
+            }
         };
         submit(
             &command_api,
@@ -2349,6 +2378,64 @@ mod tests {
         .await;
         let ready = terminal(&state_api, "enable", "enabled").await;
         let from: Pose = serde_json::from_value(ready["tcp"].clone()).unwrap();
+        if benchmark {
+            let mut state = ready;
+            let mut pose = from;
+            let replay: Vec<(Pose, f64, String)> = match case {
+                TcpCase::Accumulated => {
+                    serde_json::from_str(include_str!("../tests/fixtures/tcp-targets.json"))
+                        .unwrap()
+                }
+                _ => Vec::new(),
+            };
+            // Repeat the fixture pre-move from the new measured pose after
+            // the accumulated sequence, without resetting the emulated board.
+            let count = if matches!(case, TcpCase::Accumulated) {
+                assert_eq!(replay.len(), 58);
+                replay.len() + 1
+            } else {
+                11
+            };
+            for i in 0..count {
+                let (goal, duration, id) = if let Some(entry) = replay.get(i) {
+                    entry.clone()
+                } else {
+                    let (delta, duration) = if i == 0 || !replay.is_empty() {
+                        ([0.002, -0.002, 0.001, 0., 0., 0.023], 0.7)
+                    } else {
+                        ([-0.0002, 0., 0., 0., 0.008, 0.], 0.02)
+                    };
+                    (
+                        offset_pose(&pose, delta, Frame::Base).unwrap(),
+                        duration,
+                        format!("cycle-{i}"),
+                    )
+                };
+                submit(
+                    &command_api,
+                    key,
+                    &state["generation"],
+                    &id,
+                    json!({"kind":"move_tcp","tcp":goal,"duration_s":duration}),
+                )
+                .await;
+                state = terminal(&state_api, &id, "tcp_reached").await;
+                let result = result_for(&state, &id);
+                let elapsed = result["actual_duration_s"].as_f64().unwrap();
+                assert!(elapsed >= duration);
+                pose = serde_json::from_value(result["measured_tcp"].clone()).unwrap();
+                let error = pose_error(&pose, &goal);
+                let mm = error[..3].iter().map(|e| e * e).sum::<f64>().sqrt() * 1000.;
+                let rad = error[3..].iter().map(|e| e * e).sum::<f64>().sqrt();
+                eprintln!("{id} elapsed={elapsed:.6} mm={mm:.6} rad={rad:.7}");
+                assert!(mm <= 1. && rad <= 1_f64.to_radians());
+            }
+            renew.abort();
+            assert!(arm.shutdown(Duration::from_millis(500)));
+            server.shutdown().await;
+            assert!(journal.shutdown(Duration::from_secs(1)));
+            return;
+        }
         submit(
             &command_api,
             key,
